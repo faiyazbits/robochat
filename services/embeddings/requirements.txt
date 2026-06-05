@@ -1,0 +1,6 @@
+fastapi>=0.115
+uvicorn[standard]>=0.30
+pydantic>=2.9
+FlagEmbedding>=1.2.10
+# CPU-only torch keeps the image portable across x86 and Apple Silicon.
+torch>=2.2

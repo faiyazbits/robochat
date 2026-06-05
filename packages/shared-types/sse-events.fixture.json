@@ -1,0 +1,41 @@
+{
+  "$comment": "Single source of truth for the SSE event protocol. Both the TypeScript test (sse-events.test.ts) and the Python parity test (apps/api/tests/test_sse_contract_parity.py) assert against this exact file. Field types use JSON-ish tags; a trailing '?' marks an optional field. The 'type' field is always the literal discriminant.",
+  "events": {
+    "token": {
+      "type": "literal",
+      "value": "string"
+    },
+    "agent_state": {
+      "type": "literal",
+      "node": "string",
+      "state": "string"
+    },
+    "tool_started": {
+      "type": "literal",
+      "tool": "string",
+      "args?": "object"
+    },
+    "tool_result": {
+      "type": "literal",
+      "tool": "string",
+      "ok": "boolean",
+      "summary?": "string"
+    },
+    "cache_hit": {
+      "type": "literal",
+      "similarity": "number"
+    },
+    "awaiting_close": {
+      "type": "literal"
+    },
+    "done": {
+      "type": "literal",
+      "conversationId?": "string"
+    },
+    "error": {
+      "type": "literal",
+      "code": "string",
+      "message": "string"
+    }
+  }
+}
