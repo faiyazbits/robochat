@@ -1,6 +1,19 @@
 <main>
   <h1>Robochat</h1>
-  <p>Product-support assistant for Robogebra. The chat bubble widget arrives in issue 03.</p>
+  <p>
+    Standalone harness for the chat bubble widget. This input fakes the host
+    app's identity — the username becomes the JWT's <code>user_id</code> claim.
+  </p>
+
+  <label class="username">
+    Username
+    <input
+      type="text"
+      name="username"
+      placeholder="e.g. ada"
+      [(ngModel)]="username"
+    />
+  </label>
 </main>
 
-<router-outlet />
+<app-chat-widget />

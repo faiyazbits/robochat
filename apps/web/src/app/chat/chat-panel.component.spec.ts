@@ -1,0 +1,120 @@
+import { ComponentFixture, TestBed } from '@angular/core/testing';
+import { ChatPanelComponent } from './chat-panel.component';
+import { FETCH, ROBOCHAT_CONFIG } from './config';
+import { IdentityService } from './identity.service';
+
+/**
+ * A controllable SSE response: the test holds the stream controller and pushes
+ * frames one at a time, driving the *real* parser + service through the panel.
+ */
+class FakeStream {
+  private controller!: ReadableStreamDefaultController<Uint8Array>;
+  private readonly encoder = new TextEncoder();
+  readonly response: Response;
+
+  constructor() {
+    const body = new ReadableStream<Uint8Array>({
+      start: (controller) => {
+        this.controller = controller;
+      },
+    });
+    this.response = new Response(body, { status: 200 });
+  }
+
+  push(frame: string): void {
+    this.controller.enqueue(this.encoder.encode(frame));
+  }
+
+  close(): void {
+    this.controller.close();
+  }
+}
+
+describe('ChatPanelComponent', () => {
+  let fixture: ComponentFixture<ChatPanelComponent>;
+  let component: ChatPanelComponent;
+  let fake: FakeStream;
+
+  function html(): string {
+    return (fixture.nativeElement as HTMLElement).textContent ?? '';
+  }
+
+  /** Text of the assistant (non-user) message bubble, if rendered. */
+  function assistantText(): string {
+    const el = (fixture.nativeElement as HTMLElement).querySelector(
+      '.message:not(.message--user)',
+    );
+    return el?.textContent?.trim() ?? '';
+  }
+
+  async function settle(): Promise<void> {
+    // The SSE reads resolve as native promises Angular's zone doesn't track, so
+    // flush a real task tick to let the for-await loop apply its signal updates
+    // before driving change detection.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await fixture.whenStable();
+    fixture.detectChanges();
+  }
+
+  beforeEach(async () => {
+    fake = new FakeStream();
+    const fakeFetch = (() => Promise.resolve(fake.response)) as unknown as typeof fetch;
+
+    await TestBed.configureTestingModule({
+      imports: [ChatPanelComponent],
+      providers: [
+        { provide: FETCH, useValue: fakeFetch },
+        {
+          provide: ROBOCHAT_CONFIG,
+          useValue: { apiBaseUrl: 'http://test.local', jwtSecret: 'test-secret' },
+        },
+      ],
+    }).compileComponents();
+
+    TestBed.inject(IdentityService).setUsername('ada');
+    fixture = TestBed.createComponent(ChatPanelComponent);
+    component = fixture.componentInstance;
+    fixture.detectChanges();
+  });
+
+  it('hides starters and renders tokens incrementally until done', async () => {
+    expect(html()).toContain('How does Search work');
+
+    const sending = component.send('Hello world');
+    await settle();
+
+    // Starters gone, streaming in progress.
+    expect(html()).not.toContain('How does Search work');
+    expect(component['status']()).toBe('streaming');
+
+    fake.push('data: {"type":"token","value":"Hello "}\r\n\r\n');
+    await settle();
+    expect(assistantText()).toBe('Hello');
+    expect(component['status']()).toBe('streaming');
+
+    fake.push('data: {"type":"token","value":"world"}\r\n\r\n');
+    await settle();
+    expect(assistantText()).toBe('Hello world');
+    expect(component['status']()).toBe('streaming');
+
+    fake.push('data: {"type":"done"}\r\n\r\n');
+    fake.close();
+    await sending;
+    await settle();
+
+    expect(component['status']()).toBe('idle');
+  });
+
+  it('surfaces the error state on an error frame', async () => {
+    const sending = component.send('Hello');
+    await settle();
+
+    fake.push('data: {"type":"error","code":"boom","message":"It broke"}\r\n\r\n');
+    fake.close();
+    await sending;
+    await settle();
+
+    expect(component['status']()).toBe('error');
+    expect(html()).toContain('It broke');
+  });
+});

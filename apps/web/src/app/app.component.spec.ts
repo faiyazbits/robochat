@@ -1,10 +1,18 @@
 import { TestBed } from '@angular/core/testing';
 import { AppComponent } from './app.component';
+import { FETCH, ROBOCHAT_CONFIG } from './chat/config';
 
 describe('AppComponent', () => {
   beforeEach(async () => {
     await TestBed.configureTestingModule({
       imports: [AppComponent],
+      providers: [
+        {
+          provide: ROBOCHAT_CONFIG,
+          useValue: { apiBaseUrl: 'http://test.local', jwtSecret: 'test-secret' },
+        },
+        { provide: FETCH, useValue: (() => Promise.reject('no network in test')) as unknown as typeof fetch },
+      ],
     }).compileComponents();
   });
 

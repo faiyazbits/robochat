@@ -1,17 +1,24 @@
-import { Component } from '@angular/core';
-import { RouterOutlet } from '@angular/router';
-import type { ServerSentEvent } from '@robochat/shared-types';
+import { Component, inject } from '@angular/core';
+import { FormsModule } from '@angular/forms';
+import { ChatWidgetComponent } from './chat/chat-widget.component';
+import { IdentityService } from './chat/identity.service';
 
 @Component({
   selector: 'app-root',
-  imports: [RouterOutlet],
+  imports: [FormsModule, ChatWidgetComponent],
   templateUrl: './app.component.html',
   styleUrl: './app.component.css',
 })
 export class AppComponent {
   title = 'web';
 
-  // Smoke check that the shared SSE contract resolves and typechecks here.
-  // The streaming client that consumes these events arrives in issue 03.
-  protected readonly lastEvent: ServerSentEvent = { type: 'done' };
+  private readonly identity = inject(IdentityService);
+
+  /** Bridges the harness username input to the identity service. */
+  protected get username(): string {
+    return this.identity.username();
+  }
+  protected set username(value: string) {
+    this.identity.setUsername(value);
+  }
 }
