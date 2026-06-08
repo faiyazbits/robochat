@@ -22,6 +22,7 @@ from robochat_api.graph.qa import build_qa_graph
 from robochat_api.graph.state import Scope
 from robochat_api.llm.classifier import StubClassifier
 from robochat_api.llm.provider import FakeProvider
+from robochat_api.rag.cache import CacheHit, StubSemanticCache
 from robochat_api.rag.retrieve import RetrievedChunk
 
 
@@ -50,11 +51,14 @@ def test_graph_retrieves_then_generates() -> None:
     provider = FakeProvider(["The Edit and Explore tool ", "updates live."])
     # Inject an in-scope classifier so the shared-provider LLMClassifier doesn't
     # consume the FakeProvider's chunks (which would break the call-count
-    # assertion below).
+    # assertion below). The cache stub misses so retrieve+generate run; without
+    # it DefaultDeps would default to QdrantSemanticCache and hit the network.
+    cache = StubSemanticCache(hit=None)
     deps = DefaultDeps(
         retriever=retriever,
         provider=provider,
         classifier=StubClassifier(Scope.IN_SCOPE),
+        cache=cache,
     )
     graph = build_qa_graph(deps)
 
@@ -80,6 +84,11 @@ def test_graph_retrieves_then_generates() -> None:
     # The answer stream replays the provider chunks verbatim.
     assert answer == "The Edit and Explore tool updates live."
 
+    # Write-through on a cache miss: the full answer was stored once.
+    assert cache.stored == [
+        ("How does Edit and Explore work?", "The Edit and Explore tool updates live.")
+    ]
+
 
 def _chunk() -> RetrievedChunk:
     return RetrievedChunk(
@@ -104,10 +113,14 @@ def _run_graph(graph, question: str) -> tuple[dict[str, object], str]:
 def test_off_topic_refuses_without_retrieving() -> None:
     retriever = StubRetriever([_chunk()])
     provider = FakeProvider(["should-not-be-used"])
+    # Off-topic refuses before the cache node, so it's never consulted; pass a
+    # stub for uniformity and assert it stayed untouched.
+    cache = StubSemanticCache()
     deps = DefaultDeps(
         retriever=retriever,
         provider=provider,
         classifier=StubClassifier(Scope.OFF_TOPIC),
+        cache=cache,
     )
     graph = build_qa_graph(deps)
 
@@ -115,18 +128,22 @@ def test_off_topic_refuses_without_retrieving() -> None:
 
     assert answer == OFF_TOPIC_REFUSAL
     assert result["scope"] == Scope.OFF_TOPIC
-    # RAG was bypassed entirely.
+    # RAG and the cache were bypassed entirely.
     assert retriever.queries == []
     assert provider.calls == []
+    assert cache.lookups == []
+    assert cache.stored == []
 
 
 def test_math_tutoring_points_to_in_app_assistant() -> None:
     retriever = StubRetriever([_chunk()])
     provider = FakeProvider(["should-not-be-used"])
+    cache = StubSemanticCache()
     deps = DefaultDeps(
         retriever=retriever,
         provider=provider,
         classifier=StubClassifier(Scope.MATH_TUTORING),
+        cache=cache,
     )
     graph = build_qa_graph(deps)
 
@@ -135,19 +152,23 @@ def test_math_tutoring_points_to_in_app_assistant() -> None:
     assert answer == MATH_TUTORING_REFUSAL
     assert "AI Assistant" in answer
     assert result["scope"] == Scope.MATH_TUTORING
-    # RAG was bypassed entirely.
+    # RAG and the cache were bypassed entirely.
     assert retriever.queries == []
     assert provider.calls == []
+    assert cache.lookups == []
+    assert cache.stored == []
 
 
 def test_in_scope_passes_through_to_generate() -> None:
     chunk = _chunk()
     retriever = StubRetriever([chunk])
     provider = FakeProvider(["The Edit and Explore tool ", "updates live."])
+    cache = StubSemanticCache(hit=None)
     deps = DefaultDeps(
         retriever=retriever,
         provider=provider,
         classifier=StubClassifier(Scope.IN_SCOPE),
+        cache=cache,
     )
     graph = build_qa_graph(deps)
 
@@ -158,3 +179,54 @@ def test_in_scope_passes_through_to_generate() -> None:
     assert result["chunks"] == [chunk]
     assert len(provider.calls) == 1
     assert answer == "The Edit and Explore tool updates live."
+    # Write-through on a cache miss.
+    assert cache.stored == [
+        ("How does Edit and Explore work?", "The Edit and Explore tool updates live.")
+    ]
+
+
+def test_cache_hit_replays_without_retrieving() -> None:
+    retriever = StubRetriever([_chunk()])
+    provider = FakeProvider(["should-not-be-used"])
+    cache = StubSemanticCache(
+        hit=CacheHit(answer="Cached answer about Edit and Explore.", similarity=0.97)
+    )
+    deps = DefaultDeps(
+        retriever=retriever,
+        provider=provider,
+        classifier=StubClassifier(Scope.IN_SCOPE),
+        cache=cache,
+    )
+    graph = build_qa_graph(deps)
+
+    result, answer = _run_graph(graph, "How does Edit and Explore work?")
+
+    assert answer == "Cached answer about Edit and Explore."
+    assert result["cache_hit"] == {"similarity": 0.97}
+    # RAG and generation were bypassed; nothing fresh stored.
+    assert retriever.queries == []
+    assert provider.calls == []
+    assert cache.stored == []
+
+
+def test_cache_miss_generates_and_stores() -> None:
+    chunk = _chunk()
+    retriever = StubRetriever([chunk])
+    provider = FakeProvider(["The Edit and Explore tool ", "updates live."])
+    cache = StubSemanticCache(hit=None)
+    deps = DefaultDeps(
+        retriever=retriever,
+        provider=provider,
+        classifier=StubClassifier(Scope.IN_SCOPE),
+        cache=cache,
+    )
+    graph = build_qa_graph(deps)
+
+    result, answer = _run_graph(graph, "How does Edit and Explore work?")
+
+    assert result["chunks"] == [chunk]
+    assert len(provider.calls) == 1
+    assert answer == "The Edit and Explore tool updates live."
+    assert cache.stored == [
+        ("How does Edit and Explore work?", "The Edit and Explore tool updates live.")
+    ]

@@ -67,6 +67,28 @@ class _RefusingGraph:
         }
 
 
+class _CacheHitGraph:
+    """Stands in for the compiled QA graph on a cache hit: replays the cached
+    answer as token-like pieces and carries a ``cache_hit`` marker."""
+
+    def __init__(self, answer: str, similarity: float) -> None:
+        self._answer = answer
+        self._similarity = similarity
+
+    async def ainvoke(self, state: dict[str, object], *_a: object, **_k: object) -> dict[str, object]:
+        async def _stream():
+            words = self._answer.split(" ")
+            for i, word in enumerate(words):
+                yield word if i == len(words) - 1 else f"{word} "
+
+        return {
+            "chunks": [],
+            "answer_stream": _stream(),
+            "final_answer": "",
+            "cache_hit": {"similarity": self._similarity},
+        }
+
+
 @pytest.fixture
 def client(monkeypatch: pytest.MonkeyPatch) -> TestClient:
     app.dependency_overrides[get_settings] = _test_settings
@@ -145,6 +167,41 @@ def test_streams_refusal_end_to_end(monkeypatch: pytest.MonkeyPatch) -> None:
 
         tokens = [e["value"] for e in events if e["type"] == "token"]
         assert "AI Assistant" in "".join(tokens)
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_streams_cache_hit_end_to_end(monkeypatch: pytest.MonkeyPatch) -> None:
+    app.dependency_overrides[get_settings] = _test_settings
+    cached = "Edit and Explore updates the construction live."
+    monkeypatch.setattr(
+        "robochat_api.streaming.bridge._default_qa_graph",
+        _CacheHitGraph(cached, similarity=0.97),
+    )
+    try:
+        token = _mint({"user_id": "u1"})
+        response = TestClient(app).post(
+            "/chat",
+            headers={"Authorization": f"Bearer {token}"},
+            json={"message": "How does Edit and Explore work?"},
+        )
+
+        assert response.status_code == 200
+        events = _parse_sse(response.text)
+
+        types = [e["type"] for e in events]
+        # Two leading agent_state frames, the cache_hit frame, then tokens, done.
+        assert types[0] == "agent_state"
+        assert types[1] == "agent_state"
+        assert types[2] == "cache_hit"
+        assert types[-1] == "done"
+        assert all(t == "token" for t in types[3:-1])
+
+        cache_hit_frame = events[2]
+        assert cache_hit_frame["similarity"] == 0.97
+
+        tokens = [e["value"] for e in events if e["type"] == "token"]
+        assert "".join(tokens) == cached
     finally:
         app.dependency_overrides.clear()
 

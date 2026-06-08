@@ -34,3 +34,5 @@ class QAState(TypedDict, total=False):
     chunks: list[RetrievedChunk]
     answer_stream: AsyncIterator[str] | None
     final_answer: str
+    query_vector: list[float]
+    cache_hit: dict[str, float] | None   # {"similarity": 0.97} on a hit, else absent/None

@@ -69,6 +69,12 @@ async def stream_qa_turn(
 
             yield AgentStateEvent(node="generate", state="thinking")
 
+            cache_hit = result.get("cache_hit")
+            if cache_hit:
+                from robochat_api.sse_events import CacheHitEvent
+
+                yield CacheHitEvent(similarity=float(cache_hit["similarity"]))
+
             if answer_stream is None:
                 # No LLM configured: yield the buffered final_answer as one
                 # token so the client still sees a body, then close.

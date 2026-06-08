@@ -10,9 +10,11 @@ from __future__ import annotations
 
 from langgraph.graph import END, START, StateGraph
 
+from robochat_api.config import get_settings
 from robochat_api.graph.nodes import (
     DefaultDeps,
     GraphDeps,
+    cache_node,
     generate_node,
     guardrail_node,
     refuse_node,
@@ -21,16 +23,24 @@ from robochat_api.graph.nodes import (
 from robochat_api.graph.state import QAState, Scope
 from robochat_api.llm.classifier import LLMClassifier
 from robochat_api.llm.provider import get_provider as _default_get_provider
+from robochat_api.rag.cache import NullSemanticCache, QdrantSemanticCache
 from robochat_api.rag.retrieve import get_retriever as _default_get_retriever
 
 
 def _route_on_scope(state: QAState) -> str:
-    """Conditional-edge selector: in-scope messages retrieve, the rest refuse.
+    """Conditional-edge selector: in-scope messages hit the cache, the rest
+    refuse.
 
     Reads ``scope`` only — the guardrail node is what sets it. The return value
     must be a key in the path map passed to ``add_conditional_edges``.
     """
-    return "retrieve" if state.get("scope") == Scope.IN_SCOPE else "refuse"
+    return "cache" if state.get("scope") == Scope.IN_SCOPE else "refuse"
+
+
+def _route_on_cache(state: QAState) -> str:
+    """Conditional-edge selector: a cache hit short-circuits to END, a miss
+    falls through to retrieve."""
+    return "end" if state.get("cache_hit") else "retrieve"
 
 
 def build_qa_graph(deps: GraphDeps):
@@ -42,6 +52,9 @@ def build_qa_graph(deps: GraphDeps):
     async def _refuse(state: QAState) -> dict[str, object]:
         return await refuse_node(state, deps=deps)
 
+    async def _cache(state: QAState) -> dict[str, object]:
+        return await cache_node(state, deps=deps)
+
     async def _retrieve(state: QAState) -> dict[str, object]:
         return await retrieve_node(state, deps=deps)
 
@@ -51,13 +64,19 @@ def build_qa_graph(deps: GraphDeps):
     builder = StateGraph(QAState)
     builder.add_node("guardrail", _guardrail)
     builder.add_node("refuse", _refuse)
+    builder.add_node("cache", _cache)
     builder.add_node("retrieve", _retrieve)
     builder.add_node("generate", _generate)
     builder.add_edge(START, "guardrail")
     builder.add_conditional_edges(
         "guardrail",
         _route_on_scope,
-        {"retrieve": "retrieve", "refuse": "refuse"},
+        {"cache": "cache", "refuse": "refuse"},
+    )
+    builder.add_conditional_edges(
+        "cache",
+        _route_on_cache,
+        {"retrieve": "retrieve", "end": END},
     )
     builder.add_edge("refuse", END)
     builder.add_edge("retrieve", "generate")
@@ -69,10 +88,17 @@ def default_deps() -> DefaultDeps:
     """The production dependency bundle: cached retriever + cached provider,
     with a classifier backed by the same provider."""
     provider = _default_get_provider()
+    settings = get_settings()
+    cache = (
+        QdrantSemanticCache(settings)
+        if settings.cache_enabled
+        else NullSemanticCache()
+    )
     return DefaultDeps(
         retriever=_default_get_retriever(),
         provider=provider,
         classifier=LLMClassifier(provider),
+        cache=cache,
     )
 
 

@@ -46,6 +46,12 @@ class Settings(BaseSettings):
     rag_chunk_target_tokens: int = 400
     rag_chunk_similarity_threshold: float = 0.5
 
+    # --- Semantic cache (issue 06) -----------------------------------------
+    qdrant_cache_collection: str = "robogebra_qa_cache"
+    cache_similarity_threshold: float = 0.92
+    cache_ttl_seconds: int = 86_400          # 24h
+    cache_enabled: bool = True
+
 
 @lru_cache
 def get_settings() -> Settings:

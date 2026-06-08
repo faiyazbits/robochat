@@ -14,6 +14,11 @@ from typing import Protocol
 from robochat_api.graph.state import QAState, Scope
 from robochat_api.llm.classifier import Classifier, LLMClassifier
 from robochat_api.llm.provider import ChatMessage, LLMProvider
+from robochat_api.rag.cache import (
+    NullSemanticCache,
+    QdrantSemanticCache,
+    SemanticCache,
+)
 from robochat_api.rag.retrieve import RetrievedChunk, Retriever
 
 PromptBuilder = Callable[[str, list[RetrievedChunk]], list[ChatMessage]]
@@ -46,6 +51,7 @@ class GraphDeps(Protocol):
     provider: LLMProvider
     prompt: PromptBuilder
     classifier: Classifier
+    cache: SemanticCache
 
 
 def build_grounded_prompt(
@@ -85,12 +91,36 @@ class DefaultDeps:
     provider: LLMProvider
     prompt: PromptBuilder = build_grounded_prompt
     classifier: Classifier = field(default=None)  # type: ignore[assignment]
+    cache: SemanticCache = field(default=None)  # type: ignore[assignment]
 
     def __post_init__(self) -> None:
         # Default the classifier to one backed by the same provider, so callers
         # passing only retriever/provider keep working.
         if self.classifier is None:
             self.classifier = LLMClassifier(self.provider)
+        # Default the cache the same way: a Qdrant-backed cache when enabled,
+        # a no-op cache otherwise.
+        if self.cache is None:
+            from robochat_api.config import get_settings
+
+            settings = get_settings()
+            self.cache = (
+                QdrantSemanticCache(settings)
+                if settings.cache_enabled
+                else NullSemanticCache()
+            )
+
+
+def _token_stream(text: str) -> AsyncIterator[str]:
+    """Replay ``text`` as word-split token-like pieces, so the bridge consumes
+    a canned/cached answer exactly like a real provider stream."""
+
+    async def _stream() -> AsyncIterator[str]:
+        words = text.split(" ")
+        for i, word in enumerate(words):
+            yield word if i == len(words) - 1 else f"{word} "
+
+    return _stream()
 
 
 async def retrieve_node(state: QAState, *, deps: GraphDeps) -> dict[str, object]:
@@ -103,12 +133,48 @@ async def retrieve_node(state: QAState, *, deps: GraphDeps) -> dict[str, object]
 async def generate_node(
     state: QAState, *, deps: GraphDeps
 ) -> dict[str, object]:
-    """Build the grounded prompt and ask the provider to stream an answer."""
+    """Build the grounded prompt and ask the provider to stream an answer.
+
+    Wraps the provider stream with write-through: when the stream is fully
+    drained the complete answer is written to the semantic cache. Generate is
+    only reachable on a cache-miss in-scope turn, so "always store on
+    completion" is correct. A client disconnect that leaves the stream
+    undrained simply skips the store (we never cache partial answers).
+    """
     question = state["question"]
     chunks = state.get("chunks", [])
     messages = deps.prompt(question, chunks)
-    stream: AsyncIterator[str] = deps.provider.stream_chat(messages)
-    return {"answer_stream": stream, "final_answer": ""}
+    inner = deps.provider.stream_chat(messages)
+    vector = state.get("query_vector")
+
+    async def _store_on_complete() -> AsyncIterator[str]:
+        pieces: list[str] = []
+        async for piece in inner:
+            pieces.append(piece)
+            yield piece
+        await deps.cache.store(question, "".join(pieces), vector=vector)
+
+    return {"answer_stream": _store_on_complete(), "final_answer": ""}
+
+
+async def cache_node(state: QAState, *, deps: GraphDeps) -> dict[str, object]:
+    """Look up the question in the semantic cache.
+
+    On a miss only the computed query vector is stashed (so the write-through
+    in :func:`generate_node` reuses it — one embed per cache turn). On a hit the
+    cached answer is replayed as a token stream and retrieve+generate are
+    short-circuited by the routing.
+    """
+    lookup = await deps.cache.lookup(state["question"])
+    if lookup.hit is None:
+        return {"query_vector": lookup.vector}
+    return {
+        "query_vector": lookup.vector,
+        "cache_hit": {"similarity": lookup.hit.similarity},
+        "answer_stream": _token_stream(lookup.hit.answer),
+        "final_answer": "",
+        "chunks": [],
+    }
 
 
 async def guardrail_node(state: QAState, *, deps: GraphDeps) -> dict[str, object]:
@@ -128,10 +194,4 @@ async def refuse_node(state: QAState, *, deps: GraphDeps) -> dict[str, object]:
         if state.get("scope") == Scope.MATH_TUTORING
         else OFF_TOPIC_REFUSAL
     )
-
-    async def _stream() -> AsyncIterator[str]:
-        words = message.split(" ")
-        for i, word in enumerate(words):
-            yield word if i == len(words) - 1 else f"{word} "
-
-    return {"answer_stream": _stream(), "final_answer": "", "chunks": []}
+    return {"answer_stream": _token_stream(message), "final_answer": "", "chunks": []}
