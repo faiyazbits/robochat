@@ -8,14 +8,30 @@ work, and return a partial state update. They do *not* emit SSE frames; the
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Protocol
 
-from robochat_api.graph.state import QAState
+from robochat_api.graph.state import QAState, Scope
+from robochat_api.llm.classifier import Classifier, LLMClassifier
 from robochat_api.llm.provider import ChatMessage, LLMProvider
 from robochat_api.rag.retrieve import RetrievedChunk, Retriever
 
 PromptBuilder = Callable[[str, list[RetrievedChunk]], list[ChatMessage]]
+
+# Canned refusals streamed verbatim (per-word) so the bridge consumes them
+# exactly like a real answer. The math copy points the user to Robogebra's
+# separate in-app AI Assistant.
+OFF_TOPIC_REFUSAL = (
+    "I'm Robogebra's product-support assistant, so I can only help with "
+    "questions about Robogebra's features and how to use them. I can't help "
+    "with that one, but I'm happy to answer anything about the product."
+)
+MATH_TUTORING_REFUSAL = (
+    "I'm Robogebra's product-support assistant, so I help with questions about "
+    "the product itself rather than solving math problems. For math tutoring, "
+    "please use the in-app AI Assistant inside Robogebra — it's built for that. "
+    "I'm here if you have any questions about how the product works."
+)
 
 
 class GraphDeps(Protocol):
@@ -23,12 +39,13 @@ class GraphDeps(Protocol):
 
     ``retriever`` produces chunks, ``provider`` produces a streamed answer,
     ``prompt`` turns (question, chunks) into the chat prompt the provider
-    sees. Tests swap any of the three.
+    sees, ``classifier`` decides the guardrail scope. Tests swap any of them.
     """
 
     retriever: Retriever
     provider: LLMProvider
     prompt: PromptBuilder
+    classifier: Classifier
 
 
 def build_grounded_prompt(
@@ -67,6 +84,13 @@ class DefaultDeps:
     retriever: Retriever
     provider: LLMProvider
     prompt: PromptBuilder = build_grounded_prompt
+    classifier: Classifier = field(default=None)  # type: ignore[assignment]
+
+    def __post_init__(self) -> None:
+        # Default the classifier to one backed by the same provider, so callers
+        # passing only retriever/provider keep working.
+        if self.classifier is None:
+            self.classifier = LLMClassifier(self.provider)
 
 
 async def retrieve_node(state: QAState, *, deps: GraphDeps) -> dict[str, object]:
@@ -85,3 +109,29 @@ async def generate_node(
     messages = deps.prompt(question, chunks)
     stream: AsyncIterator[str] = deps.provider.stream_chat(messages)
     return {"answer_stream": stream, "final_answer": ""}
+
+
+async def guardrail_node(state: QAState, *, deps: GraphDeps) -> dict[str, object]:
+    """Classify the message into a :class:`Scope`; routing reads it downstream."""
+    scope = await deps.classifier.classify(state["question"])
+    return {"scope": scope}
+
+
+async def refuse_node(state: QAState, *, deps: GraphDeps) -> dict[str, object]:
+    """Stream a canned refusal for an off-topic or math-tutoring message.
+
+    Mirrors :func:`generate_node`'s shape (an ``answer_stream`` of token-like
+    pieces) so the bridge streams it identically to a real answer.
+    """
+    message = (
+        MATH_TUTORING_REFUSAL
+        if state.get("scope") == Scope.MATH_TUTORING
+        else OFF_TOPIC_REFUSAL
+    )
+
+    async def _stream() -> AsyncIterator[str]:
+        words = message.split(" ")
+        for i, word in enumerate(words):
+            yield word if i == len(words) - 1 else f"{word} "
+
+    return {"answer_stream": _stream(), "final_answer": "", "chunks": []}

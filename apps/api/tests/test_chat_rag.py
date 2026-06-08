@@ -46,6 +46,27 @@ class _FakeGraph:
         return {"chunks": ["fake-chunk"], "answer_stream": stream, "final_answer": ""}
 
 
+class _RefusingGraph:
+    """Stands in for the compiled QA graph when the guardrail refuses: streams a
+    canned refusal as token-like pieces, no retrieval."""
+
+    def __init__(self, refusal: str, scope: str) -> None:
+        self._refusal = refusal
+        self._scope = scope
+
+    async def ainvoke(self, state: dict[str, object], *_a: object, **_k: object) -> dict[str, object]:
+        async def _stream():
+            for piece in self._refusal.split(" "):
+                yield f"{piece} "
+
+        return {
+            "chunks": [],
+            "answer_stream": _stream(),
+            "final_answer": "",
+            "scope": self._scope,
+        }
+
+
 @pytest.fixture
 def client(monkeypatch: pytest.MonkeyPatch) -> TestClient:
     app.dependency_overrides[get_settings] = _test_settings
@@ -96,6 +117,36 @@ def test_streams_agent_state_then_tokens_then_done(client: TestClient) -> None:
 
     tokens = [e["value"] for e in events if e["type"] == "token"]
     assert "".join(tokens) == "Hello world!"
+
+
+def test_streams_refusal_end_to_end(monkeypatch: pytest.MonkeyPatch) -> None:
+    app.dependency_overrides[get_settings] = _test_settings
+    refusal = "Please use the in-app AI Assistant for math."
+    monkeypatch.setattr(
+        "robochat_api.streaming.bridge._default_qa_graph",
+        _RefusingGraph(refusal, scope="math_tutoring"),
+    )
+    try:
+        token = _mint({"user_id": "u1"})
+        response = TestClient(app).post(
+            "/chat",
+            headers={"Authorization": f"Bearer {token}"},
+            json={"message": "solve 2x + 3 = 7"},
+        )
+
+        assert response.status_code == 200
+        events = _parse_sse(response.text)
+
+        types = [e["type"] for e in events]
+        assert types[0] == "agent_state"
+        assert types[1] == "agent_state"
+        assert types[-1] == "done"
+        assert all(t == "token" for t in types[2:-1])
+
+        tokens = [e["value"] for e in events if e["type"] == "token"]
+        assert "AI Assistant" in "".join(tokens)
+    finally:
+        app.dependency_overrides.clear()
 
 
 def test_missing_token_is_401(client: TestClient) -> None:

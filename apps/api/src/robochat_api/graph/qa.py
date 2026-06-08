@@ -1,4 +1,5 @@
-"""The compiled Feature-Q&A LangGraph: ``START -> retrieve -> generate -> END``.
+"""The compiled Feature-Q&A LangGraph with a topical guardrail at the front:
+``START -> guardrail -> { refuse -> END | retrieve -> generate -> END }``.
 
 The compiled graph is exposed as a module-level singleton ``qa_graph`` built
 from the production defaults. Tests build their own graph with
@@ -13,15 +14,33 @@ from robochat_api.graph.nodes import (
     DefaultDeps,
     GraphDeps,
     generate_node,
+    guardrail_node,
+    refuse_node,
     retrieve_node,
 )
-from robochat_api.graph.state import QAState
+from robochat_api.graph.state import QAState, Scope
+from robochat_api.llm.classifier import LLMClassifier
 from robochat_api.llm.provider import get_provider as _default_get_provider
 from robochat_api.rag.retrieve import get_retriever as _default_get_retriever
 
 
+def _route_on_scope(state: QAState) -> str:
+    """Conditional-edge selector: in-scope messages retrieve, the rest refuse.
+
+    Reads ``scope`` only — the guardrail node is what sets it. The return value
+    must be a key in the path map passed to ``add_conditional_edges``.
+    """
+    return "retrieve" if state.get("scope") == Scope.IN_SCOPE else "refuse"
+
+
 def build_qa_graph(deps: GraphDeps):
-    """Compile a minimal QA graph against an explicit dependency bundle."""
+    """Compile the guardrailed QA graph against an explicit dependency bundle."""
+
+    async def _guardrail(state: QAState) -> dict[str, object]:
+        return await guardrail_node(state, deps=deps)
+
+    async def _refuse(state: QAState) -> dict[str, object]:
+        return await refuse_node(state, deps=deps)
 
     async def _retrieve(state: QAState) -> dict[str, object]:
         return await retrieve_node(state, deps=deps)
@@ -30,17 +49,31 @@ def build_qa_graph(deps: GraphDeps):
         return await generate_node(state, deps=deps)
 
     builder = StateGraph(QAState)
+    builder.add_node("guardrail", _guardrail)
+    builder.add_node("refuse", _refuse)
     builder.add_node("retrieve", _retrieve)
     builder.add_node("generate", _generate)
-    builder.add_edge(START, "retrieve")
+    builder.add_edge(START, "guardrail")
+    builder.add_conditional_edges(
+        "guardrail",
+        _route_on_scope,
+        {"retrieve": "retrieve", "refuse": "refuse"},
+    )
+    builder.add_edge("refuse", END)
     builder.add_edge("retrieve", "generate")
     builder.add_edge("generate", END)
     return builder.compile()
 
 
 def default_deps() -> DefaultDeps:
-    """The production dependency bundle: cached retriever + cached provider."""
-    return DefaultDeps(retriever=_default_get_retriever(), provider=_default_get_provider())
+    """The production dependency bundle: cached retriever + cached provider,
+    with a classifier backed by the same provider."""
+    provider = _default_get_provider()
+    return DefaultDeps(
+        retriever=_default_get_retriever(),
+        provider=provider,
+        classifier=LLMClassifier(provider),
+    )
 
 
 # Module-level singleton; the streaming bridge invokes this in production.

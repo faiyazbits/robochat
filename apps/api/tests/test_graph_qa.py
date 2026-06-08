@@ -13,8 +13,14 @@ from __future__ import annotations
 
 import asyncio
 
-from robochat_api.graph.nodes import DefaultDeps
+from robochat_api.graph.nodes import (
+    MATH_TUTORING_REFUSAL,
+    OFF_TOPIC_REFUSAL,
+    DefaultDeps,
+)
 from robochat_api.graph.qa import build_qa_graph
+from robochat_api.graph.state import Scope
+from robochat_api.llm.classifier import StubClassifier
 from robochat_api.llm.provider import FakeProvider
 from robochat_api.rag.retrieve import RetrievedChunk
 
@@ -42,7 +48,14 @@ def test_graph_retrieves_then_generates() -> None:
     )
     retriever = StubRetriever([chunk])
     provider = FakeProvider(["The Edit and Explore tool ", "updates live."])
-    deps = DefaultDeps(retriever=retriever, provider=provider)
+    # Inject an in-scope classifier so the shared-provider LLMClassifier doesn't
+    # consume the FakeProvider's chunks (which would break the call-count
+    # assertion below).
+    deps = DefaultDeps(
+        retriever=retriever,
+        provider=provider,
+        classifier=StubClassifier(Scope.IN_SCOPE),
+    )
     graph = build_qa_graph(deps)
 
     async def _run() -> tuple[dict[str, object], str]:
@@ -65,4 +78,83 @@ def test_graph_retrieves_then_generates() -> None:
     assert "Edit and Explore lets you tweak" in user_turn.content
 
     # The answer stream replays the provider chunks verbatim.
+    assert answer == "The Edit and Explore tool updates live."
+
+
+def _chunk() -> RetrievedChunk:
+    return RetrievedChunk(
+        text="Edit and Explore lets you tweak a construction and watch it update live.",
+        source_doc="Edit_and_Explore",
+        feature="Edit and Explore",
+        section="page-1",
+        page=1,
+        score=0.9,
+    )
+
+
+def _run_graph(graph, question: str) -> tuple[dict[str, object], str]:
+    async def _run() -> tuple[dict[str, object], str]:
+        result = await graph.ainvoke({"question": question, "user_id": "u1"})
+        answer = "".join([piece async for piece in result["answer_stream"]])
+        return result, answer
+
+    return asyncio.run(_run())
+
+
+def test_off_topic_refuses_without_retrieving() -> None:
+    retriever = StubRetriever([_chunk()])
+    provider = FakeProvider(["should-not-be-used"])
+    deps = DefaultDeps(
+        retriever=retriever,
+        provider=provider,
+        classifier=StubClassifier(Scope.OFF_TOPIC),
+    )
+    graph = build_qa_graph(deps)
+
+    result, answer = _run_graph(graph, "What's the weather today?")
+
+    assert answer == OFF_TOPIC_REFUSAL
+    assert result["scope"] == Scope.OFF_TOPIC
+    # RAG was bypassed entirely.
+    assert retriever.queries == []
+    assert provider.calls == []
+
+
+def test_math_tutoring_points_to_in_app_assistant() -> None:
+    retriever = StubRetriever([_chunk()])
+    provider = FakeProvider(["should-not-be-used"])
+    deps = DefaultDeps(
+        retriever=retriever,
+        provider=provider,
+        classifier=StubClassifier(Scope.MATH_TUTORING),
+    )
+    graph = build_qa_graph(deps)
+
+    result, answer = _run_graph(graph, "Solve 2x + 3 = 7")
+
+    assert answer == MATH_TUTORING_REFUSAL
+    assert "AI Assistant" in answer
+    assert result["scope"] == Scope.MATH_TUTORING
+    # RAG was bypassed entirely.
+    assert retriever.queries == []
+    assert provider.calls == []
+
+
+def test_in_scope_passes_through_to_generate() -> None:
+    chunk = _chunk()
+    retriever = StubRetriever([chunk])
+    provider = FakeProvider(["The Edit and Explore tool ", "updates live."])
+    deps = DefaultDeps(
+        retriever=retriever,
+        provider=provider,
+        classifier=StubClassifier(Scope.IN_SCOPE),
+    )
+    graph = build_qa_graph(deps)
+
+    result, answer = _run_graph(graph, "How does Edit and Explore work?")
+
+    assert result["scope"] == Scope.IN_SCOPE
+    assert retriever.queries == ["How does Edit and Explore work?"]
+    assert result["chunks"] == [chunk]
+    assert len(provider.calls) == 1
     assert answer == "The Edit and Explore tool updates live."
