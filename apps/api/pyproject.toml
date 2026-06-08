@@ -10,12 +10,19 @@ dependencies = [
     "pyjwt>=2.9",
     "sse-starlette>=2.1",
     "pydantic-settings>=2.5",
+    "qdrant-client>=1.10",
+    "pymupdf>=1.24",
+    "langgraph>=0.2",
+    "langchain-core>=0.3",
+    "langfuse>=3.0",
+    "litellm>=1.50",
 ]
 
 [dependency-groups]
 dev = [
     "pytest>=8.3",
     "httpx>=0.27",
+    "respx>=0.21",
 ]
 
 [build-system]

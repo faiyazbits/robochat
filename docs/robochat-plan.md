@@ -85,14 +85,15 @@ robochat/
 │  └─ api/                       # FastAPI + LangGraph (uv-managed)
 │     ├─ graph/                  # guardrail, supervisor, flow sub-agents
 │     ├─ tools/                  # Pydantic-typed CRM tools per use case
-│     ├─ rag/                    # semantic chunking ingest + retriever
+│     ├─ rag/                    # semantic chunking ingest + retriever (run: python -m robochat_api.rag.ingest)
 │     ├─ cache/                  # Qdrant semantic cache
 │     ├─ crm/                    # port + Mongo-backed adapter
 │     ├─ persistence/            # Mongo checkpointer + conversations repo
 │     ├─ streaming/              # SSE event mapping from LangGraph astream
 │     └─ identity/               # JWT verification
 ├─ packages/shared-types/        # TS mirror of SSE event + DTO contracts
-├─ ingest/                       # one-off doc-ingestion script (docs/*.pdf → chunks → Qdrant)
+│                                # (doc ingestion lives in apps/api/src/robochat_api/rag/,
+│                                #  run as `python -m robochat_api.rag.ingest`)
 ├─ evals/                        # RAGAS + pytest suite + Langfuse dataset seeds
 └─ docs/                         # existing feature PDFs (the KB) + adr/ (created lazily)
 ```
@@ -102,7 +103,7 @@ robochat/
 - **Phase 0 — Foundation**: monorepo skeleton; `docker-compose` (mongo, qdrant, minio,
   embeddings, langfuse); DeepSeek wired behind provider abstraction; FastAPI `/chat` SSE echo
   → Angular bubble renders streamed tokens. JWT identity (faked from username in web).
-- **Phase 1 — Knowledge & Q&A**: `ingest/` semantic-chunks `docs/*.pdf` → Qdrant; Feature-Q&A
+- **Phase 1 — Knowledge & Q&A**: `robochat_api.rag.ingest` semantic-chunks `docs/*.pdf` → Qdrant; Feature-Q&A
   flow with RAG; **guardrail** refusing off-topic/math; **Qdrant semantic cache** (threshold +
   TTL, replay-as-stream); Langfuse tracing on. Widget shows retrieval + cache-hit states.
 - **Phase 2 — Collection flows**: LangGraph **supervisor** + Issue / Feedback / Feature-Request
@@ -125,7 +126,7 @@ identity-by-trusted-token. (Also promote the Glossary above into `CONTEXT.md`.)
 
 - **Infra up**: `docker compose up` → all services healthy; Langfuse UI, Qdrant dashboard,
   MinIO console reachable locally.
-- **Ingestion**: run `ingest/` → Qdrant RAG collection populated; spot-check chunk boundaries.
+- **Ingestion**: run `python -m robochat_api.rag.ingest` → Qdrant RAG collection populated; spot-check chunk boundaries.
 - **Q&A + guardrail**: ask "How does Edit and Explore work?" → grounded streamed answer with a
   Langfuse trace; ask a math problem / off-topic question → polite refusal. Repeat a paraphrase
   → `cache_hit` event, near-instant streamed replay.

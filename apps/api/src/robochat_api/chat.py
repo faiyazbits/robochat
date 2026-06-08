@@ -1,14 +1,15 @@
 """The ``POST /chat`` SSE endpoint.
 
-Authenticates the caller via a signed JWT (``current_user``) and streams the
-message back as ``token`` events terminated by a ``done`` event. No LLM yet —
-pure deterministic echo — proving the streaming + identity transport that
-issue 03's widget consumes.
+Authenticates the caller via a signed JWT (``current_user``) and streams a
+grounded Feature-Q&A answer back as typed SSE frames: an
+``agent_state{retrieve, retrieving}`` indicator, an
+``agent_state{generate, thinking}`` indicator, a run of ``token`` events, and a
+terminal ``done`` (or ``error``). The retrieval + generation logic lives in
+``streaming.bridge``; this module is only the HTTP + identity seam.
 """
 
 from __future__ import annotations
 
-import re
 from collections.abc import AsyncIterator
 from typing import Annotated
 
@@ -17,7 +18,8 @@ from pydantic import BaseModel
 from sse_starlette.sse import EventSourceResponse
 
 from robochat_api.identity import AuthenticatedUser, current_user
-from robochat_api.sse_events import DoneEvent, ErrorEvent, TokenEvent
+from robochat_api.sse_events import ErrorEvent
+from robochat_api.streaming.bridge import stream_qa_turn
 
 router = APIRouter()
 
@@ -29,22 +31,17 @@ class ChatRequest(BaseModel):
     message: str
 
 
-def _tokenize(message: str) -> list[str]:
-    """Split into word-chunks preserving whitespace so that joining every
-    chunk reproduces the original message exactly."""
-    return re.findall(r"\S+\s*", message)
+async def _qa_stream(message: str, *, user_id: str) -> AsyncIterator[dict[str, str]]:
+    """Adapt the bridge's typed events into ``sse-starlette`` frames.
 
-
-async def _echo_stream(message: str) -> AsyncIterator[dict[str, str]]:
-    """Yield SSE frames: a ``token`` per chunk, then a terminal ``done``.
-
-    The generator body is wrapped so that a mid-stream failure surfaces as an
-    ``error`` event frame (none occur in echo, but later slices rely on it).
+    The bridge already converts mid-stream failures into ``error`` events, so
+    the surrounding ``try/except`` here is a final backstop: any failure
+    escaping the bridge still terminates the stream as an ``error`` frame
+    rather than a torn connection.
     """
     try:
-        for chunk in _tokenize(message):
-            yield {"data": TokenEvent(value=chunk).model_dump_json()}
-        yield {"data": DoneEvent().model_dump_json()}
+        async for event in stream_qa_turn(message, user_id=user_id):
+            yield {"data": event.model_dump_json()}
     except Exception as exc:  # noqa: BLE001 — surfaced to the client as an event
         yield {
             "data": ErrorEvent(
@@ -58,4 +55,4 @@ async def chat(
     request: ChatRequest,
     user: Annotated[AuthenticatedUser, Depends(current_user)],
 ) -> EventSourceResponse:
-    return EventSourceResponse(_echo_stream(request.message))
+    return EventSourceResponse(_qa_stream(request.message, user_id=user.user_id))

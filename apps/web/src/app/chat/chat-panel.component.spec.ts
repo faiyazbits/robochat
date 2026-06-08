@@ -105,6 +105,52 @@ describe('ChatPanelComponent', () => {
     expect(component['status']()).toBe('idle');
   });
 
+  /** The agent-state chip element, if rendered. */
+  function chip(): HTMLElement | null {
+    return (fixture.nativeElement as HTMLElement).querySelector('.agent-state');
+  }
+
+  it('shows the retrieving chip until the first token, then hides it', async () => {
+    const sending = component.send('How does Search work?');
+    await settle();
+
+    fake.push('data: {"type":"agent_state","node":"retrieve","state":"retrieving"}\r\n\r\n');
+    await settle();
+    expect(chip()?.textContent).toContain('Retrieving from docs…');
+
+    fake.push('data: {"type":"token","value":"Search "}\r\n\r\n');
+    await settle();
+    // First token arrived → chip gone, answer rendering.
+    expect(chip()).toBeNull();
+    expect(assistantText()).toBe('Search');
+
+    fake.push('data: {"type":"done"}\r\n\r\n');
+    fake.close();
+    await sending;
+    await settle();
+
+    expect(chip()).toBeNull();
+    expect(component['status']()).toBe('idle');
+  });
+
+  it('clears the chip cleanly when a turn ends with no tokens', async () => {
+    const sending = component.send('How does Search work?');
+    await settle();
+
+    fake.push('data: {"type":"agent_state","node":"retrieve","state":"retrieving"}\r\n\r\n');
+    await settle();
+    expect(chip()).not.toBeNull();
+
+    fake.push('data: {"type":"done"}\r\n\r\n');
+    fake.close();
+    await sending;
+    await settle();
+
+    // Turn ended cleanly: chip gone, no crash, back to idle.
+    expect(chip()).toBeNull();
+    expect(component['status']()).toBe('idle');
+  });
+
   it('surfaces the error state on an error frame', async () => {
     const sending = component.send('Hello');
     await settle();

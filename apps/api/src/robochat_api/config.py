@@ -16,10 +16,35 @@ class Settings(BaseSettings):
 
     model_config = SettingsConfigDict(env_prefix="ROBOCHAT_")
 
+    # --- Identity (issue 02) ------------------------------------------------
     jwt_secret: str = "local-dev-jwt-secret-change-me"
     jwt_algorithm: str = "HS256"
     jwt_user_claim: str = "user_id"
     cors_origins: list[str] = ["http://localhost:4200"]
+
+    # --- RAG / vector store (issue 04) --------------------------------------
+    qdrant_url: str = "http://localhost:6333"
+    qdrant_rag_collection: str = "robogebra_docs"
+    embeddings_url: str = "http://localhost:8080"
+
+    # --- LLM provider (issue 04) --------------------------------------------
+    llm_provider: str = "deepseek"
+    deepseek_api_key: str = ""
+    deepseek_base_url: str = "https://api.deepseek.com"
+    # Deliberately NOT ``deepseek-reasoner`` per the AC.
+    deepseek_model: str = "deepseek-chat"
+    llm_temperature: float = 0.2
+
+    # --- Langfuse (issue 04) ------------------------------------------------
+    # Empty keys mean the SDK is a no-op; tests can leave these blank.
+    langfuse_public_key: str = ""
+    langfuse_secret_key: str = ""
+    langfuse_host: str = "http://localhost:3000"
+
+    # --- RAG chunking / retrieval (issue 04) -------------------------------
+    rag_top_k: int = 5
+    rag_chunk_target_tokens: int = 400
+    rag_chunk_similarity_threshold: float = 0.5
 
 
 @lru_cache

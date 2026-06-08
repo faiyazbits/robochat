@@ -2,7 +2,7 @@ import { Component, computed, inject, signal } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { ChatStreamService } from './chat-stream.service';
 import { IdentityService } from './identity.service';
-import type { ChatMessage, ChatStatus } from './chat.types';
+import type { AgentStateLabel, ChatMessage, ChatStatus } from './chat.types';
 import { STARTER_QUESTIONS } from './starter-questions';
 
 /**
@@ -37,7 +37,11 @@ import { STARTER_QUESTIONS } from './starter-questions';
           </div>
         }
 
-        @if (status() === 'streaming') {
+        @if (agentState() && !tokensReceived()) {
+          <div class="agent-state" role="status">
+            {{ agentState() === 'retrieving' ? 'Retrieving from docs…' : 'Thinking…' }}
+          </div>
+        } @else if (status() === 'streaming') {
           <div class="loading" role="status">…</div>
         }
 
@@ -116,6 +120,10 @@ import { STARTER_QUESTIONS } from './starter-questions';
       .loading {
         color: #777;
       }
+      .agent-state {
+        color: #777;
+        font-style: italic;
+      }
       .error {
         padding: 0.5rem 0.75rem;
         border-radius: 0.5rem;
@@ -160,6 +168,14 @@ export class ChatPanelComponent {
   protected readonly errorMessage = signal<string | null>(null);
   protected readonly draft = signal('');
 
+  /**
+   * The live agent-state chip label. Orthogonal to {@link status}: it shows
+   * "Retrieving from docs…" / "Thinking…" before the first token, then clears.
+   */
+  protected readonly agentState = signal<AgentStateLabel | null>(null);
+  /** Flipped true once the first token lands, which hides the chip. */
+  private readonly tokensReceived = signal(false);
+
   protected readonly showStarters = computed(() => this.messages().length === 0);
 
   /** Whether sending is currently permitted. */
@@ -189,6 +205,8 @@ export class ChatPanelComponent {
 
   async send(text: string): Promise<void> {
     this.errorMessage.set(null);
+    this.agentState.set(null);
+    this.tokensReceived.set(false);
     this.messages.update((list) => [
       ...list,
       { role: 'user', text },
@@ -199,14 +217,19 @@ export class ChatPanelComponent {
     try {
       for await (const event of this.stream.stream(text)) {
         switch (event.type) {
+          case 'agent_state':
+            this.agentState.set(event.state);
+            break;
           case 'token':
             this.appendToAssistant(event.value);
             break;
           case 'error':
+            this.agentState.set(null);
             this.status.set('error');
             this.errorMessage.set(event.message);
             return;
           case 'done':
+            this.agentState.set(null);
             this.status.set('idle');
             return;
           default:
@@ -226,6 +249,7 @@ export class ChatPanelComponent {
 
   /** Immutably append text to the trailing assistant message. */
   private appendToAssistant(value: string): void {
+    this.tokensReceived.set(true);
     this.messages.update((list) => {
       const next = [...list];
       const last = next[next.length - 1];
