@@ -19,9 +19,10 @@ from robochat_api.graph.nodes import (
     DefaultDeps,
 )
 from robochat_api.graph.qa import build_qa_graph
-from robochat_api.graph.state import Scope
+from robochat_api.graph.state import Scope, UseCase
 from robochat_api.llm.classifier import StubClassifier
 from robochat_api.llm.provider import FakeProvider
+from robochat_api.llm.router import StubIntentRouter
 from robochat_api.rag.cache import CacheHit, StubSemanticCache
 from robochat_api.rag.retrieve import RetrievedChunk
 
@@ -59,6 +60,7 @@ def test_graph_retrieves_then_generates() -> None:
         provider=provider,
         classifier=StubClassifier(Scope.IN_SCOPE),
         cache=cache,
+        router=StubIntentRouter(UseCase.FEATURE_QA),
     )
     graph = build_qa_graph(deps)
 
@@ -169,6 +171,7 @@ def test_in_scope_passes_through_to_generate() -> None:
         provider=provider,
         classifier=StubClassifier(Scope.IN_SCOPE),
         cache=cache,
+        router=StubIntentRouter(UseCase.FEATURE_QA),
     )
     graph = build_qa_graph(deps)
 
@@ -196,6 +199,7 @@ def test_cache_hit_replays_without_retrieving() -> None:
         provider=provider,
         classifier=StubClassifier(Scope.IN_SCOPE),
         cache=cache,
+        router=StubIntentRouter(UseCase.FEATURE_QA),
     )
     graph = build_qa_graph(deps)
 
@@ -219,6 +223,7 @@ def test_cache_miss_generates_and_stores() -> None:
         provider=provider,
         classifier=StubClassifier(Scope.IN_SCOPE),
         cache=cache,
+        router=StubIntentRouter(UseCase.FEATURE_QA),
     )
     graph = build_qa_graph(deps)
 

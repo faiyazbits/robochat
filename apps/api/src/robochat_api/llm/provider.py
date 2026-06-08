@@ -11,6 +11,7 @@ Swapping to GPT-4o or Claude is a one-line model-string change in ``Settings``
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import AsyncIterator
 from functools import lru_cache
 from typing import Literal, Protocol
@@ -28,6 +29,68 @@ class ChatMessage(BaseModel):
 
     role: ChatRole
     content: str = Field(min_length=0)
+
+
+class ToolSpec(BaseModel):
+    """A tool definition handed to the provider.
+
+    :meth:`from_model` is where Pydantic schemas become tool definitions: it
+    derives ``parameters`` straight from a model's JSON schema, so the model's
+    required/optional fields *are* the tool's argument contract.
+    """
+
+    name: str
+    description: str
+    parameters: dict
+
+    @classmethod
+    def from_model(
+        cls, name: str, description: str, model: type[BaseModel]
+    ) -> "ToolSpec":
+        return cls(
+            name=name,
+            description=description,
+            parameters=model.model_json_schema(),
+        )
+
+    def to_openai_tool(self) -> dict:
+        """Render as the OpenAI/LiteLLM ``tools`` entry."""
+        return {
+            "type": "function",
+            "function": {
+                "name": self.name,
+                "description": self.description,
+                "parameters": self.parameters,
+            },
+        }
+
+
+class ProposedToolCall(BaseModel):
+    """A tool call the model wants to make, before we validate/execute it."""
+
+    name: str
+    arguments: dict[str, object]
+
+
+class ToolCallingTurn(BaseModel):
+    """One non-streamed tool-calling turn: assistant text and/or tool calls."""
+
+    text: str | None = None
+    tool_calls: list[ProposedToolCall] = []
+
+
+class ToolCallingProvider(Protocol):
+    """The tool-calling seam, kept separate from ``stream_chat`` so existing
+    streaming-only consumers are unaffected."""
+
+    async def complete_with_tools(
+        self,
+        messages: list[ChatMessage],
+        *,
+        tools: list[ToolSpec],
+        temperature: float | None = None,
+    ) -> ToolCallingTurn:
+        ...
 
 
 class LLMProvider(Protocol):
@@ -84,6 +147,48 @@ class DeepSeekProvider:
                 if content:
                     yield content
 
+    async def complete_with_tools(
+        self,
+        messages: list[ChatMessage],
+        *,
+        tools: list[ToolSpec],
+        temperature: float | None = None,
+    ) -> ToolCallingTurn:
+        """One non-streamed completion with ``tool_choice="auto"``.
+
+        Parses ``response.choices[0].message`` into assistant text plus any
+        proposed tool calls (JSON-decoding each ``function.arguments``).
+        DeepSeek ``deepseek-chat`` supports OpenAI-style function calling.
+        """
+        if not self._api_key:
+            raise RuntimeError(
+                "ROBOCHAT_DEEPSEEK_API_KEY is not set — cannot call the LLM"
+            )
+        response = await litellm.acompletion(
+            model=f"openai/{self._model}",
+            api_base=self._base_url,
+            api_key=self._api_key,
+            messages=[m.model_dump() for m in messages],
+            tools=[t.to_openai_tool() for t in tools],
+            tool_choice="auto",
+            stream=False,
+            temperature=temperature if temperature is not None else 0.0,
+        )
+        message = response.choices[0].message
+        text = getattr(message, "content", None) or None
+        proposed: list[ProposedToolCall] = []
+        for call in getattr(message, "tool_calls", None) or []:
+            function = call.function
+            raw_args = function.arguments or "{}"
+            try:
+                arguments = json.loads(raw_args)
+            except (json.JSONDecodeError, TypeError):
+                arguments = {}
+            proposed.append(
+                ProposedToolCall(name=function.name, arguments=arguments)
+            )
+        return ToolCallingTurn(text=text, tool_calls=proposed)
+
 
 class FakeProvider:
     """Deterministic provider for tests: yields a fixed list of chunks."""
@@ -105,6 +210,32 @@ class FakeProvider:
             if self._delay:
                 await asyncio.sleep(self._delay)
             yield chunk
+
+
+class FakeToolCallingProvider:
+    """Deterministic tool-calling provider for tests.
+
+    Constructed with a scripted list of :class:`ToolCallingTurn`s returned in
+    order; records each call's messages/tools on ``.calls``. Makes tool-arg
+    extraction and clarifying-question paths fully deterministic.
+    """
+
+    def __init__(self, turns: list[ToolCallingTurn]) -> None:
+        self._turns = list(turns)
+        self._index = 0
+        self.calls: list[tuple[list[ChatMessage], list[ToolSpec]]] = []
+
+    async def complete_with_tools(
+        self,
+        messages: list[ChatMessage],
+        *,
+        tools: list[ToolSpec],
+        temperature: float | None = None,
+    ) -> ToolCallingTurn:
+        self.calls.append((messages, tools))
+        turn = self._turns[self._index]
+        self._index += 1
+        return turn
 
 
 def _build_provider(settings: Settings) -> LLMProvider:

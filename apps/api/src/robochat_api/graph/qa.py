@@ -15,26 +15,40 @@ from robochat_api.graph.nodes import (
     DefaultDeps,
     GraphDeps,
     cache_node,
+    collect_issue_node,
     generate_node,
     guardrail_node,
     refuse_node,
     retrieve_node,
+    supervisor_node,
 )
-from robochat_api.graph.state import QAState, Scope
+from robochat_api.graph.state import QAState, Scope, UseCase
 from robochat_api.llm.classifier import LLMClassifier
 from robochat_api.llm.provider import get_provider as _default_get_provider
+from robochat_api.llm.router import LLMIntentRouter
 from robochat_api.rag.cache import NullSemanticCache, QdrantSemanticCache
 from robochat_api.rag.retrieve import get_retriever as _default_get_retriever
 
 
 def _route_on_scope(state: QAState) -> str:
-    """Conditional-edge selector: in-scope messages hit the cache, the rest
-    refuse.
+    """Conditional-edge selector: in-scope messages go to the supervisor, the
+    rest refuse.
 
     Reads ``scope`` only — the guardrail node is what sets it. The return value
     must be a key in the path map passed to ``add_conditional_edges``.
     """
-    return "cache" if state.get("scope") == Scope.IN_SCOPE else "refuse"
+    return "supervisor" if state.get("scope") == Scope.IN_SCOPE else "refuse"
+
+
+def _route_on_use_case(state: QAState) -> str:
+    """Conditional-edge selector: the issue-collection use case runs the
+    collect_issue flow; everything else falls through to the Feature-Q&A cache
+    path (which is untouched)."""
+    return (
+        "collect_issue"
+        if state.get("use_case") == UseCase.ISSUE_COLLECTION
+        else "cache"
+    )
 
 
 def _route_on_cache(state: QAState) -> str:
@@ -49,6 +63,9 @@ def build_qa_graph(deps: GraphDeps):
     async def _guardrail(state: QAState) -> dict[str, object]:
         return await guardrail_node(state, deps=deps)
 
+    async def _supervisor(state: QAState) -> dict[str, object]:
+        return await supervisor_node(state, deps=deps)
+
     async def _refuse(state: QAState) -> dict[str, object]:
         return await refuse_node(state, deps=deps)
 
@@ -61,17 +78,27 @@ def build_qa_graph(deps: GraphDeps):
     async def _generate(state: QAState) -> dict[str, object]:
         return await generate_node(state, deps=deps)
 
+    async def _collect_issue(state: QAState) -> dict[str, object]:
+        return await collect_issue_node(state, deps=deps)
+
     builder = StateGraph(QAState)
     builder.add_node("guardrail", _guardrail)
+    builder.add_node("supervisor", _supervisor)
     builder.add_node("refuse", _refuse)
     builder.add_node("cache", _cache)
     builder.add_node("retrieve", _retrieve)
     builder.add_node("generate", _generate)
+    builder.add_node("collect_issue", _collect_issue)
     builder.add_edge(START, "guardrail")
     builder.add_conditional_edges(
         "guardrail",
         _route_on_scope,
-        {"cache": "cache", "refuse": "refuse"},
+        {"supervisor": "supervisor", "refuse": "refuse"},
+    )
+    builder.add_conditional_edges(
+        "supervisor",
+        _route_on_use_case,
+        {"cache": "cache", "collect_issue": "collect_issue"},
     )
     builder.add_conditional_edges(
         "cache",
@@ -81,12 +108,14 @@ def build_qa_graph(deps: GraphDeps):
     builder.add_edge("refuse", END)
     builder.add_edge("retrieve", "generate")
     builder.add_edge("generate", END)
+    builder.add_edge("collect_issue", END)
     return builder.compile()
 
 
 def default_deps() -> DefaultDeps:
     """The production dependency bundle: cached retriever + cached provider,
-    with a classifier backed by the same provider."""
+    with a classifier and supervisor router backed by the same provider, and a
+    CRM adapter (Mongo when configured, else in-memory)."""
     provider = _default_get_provider()
     settings = get_settings()
     cache = (
@@ -94,11 +123,21 @@ def default_deps() -> DefaultDeps:
         if settings.cache_enabled
         else NullSemanticCache()
     )
+    if settings.crm_backend == "mongo":
+        from robochat_api.crm.mongo import from_settings as _crm_from_settings
+
+        crm = _crm_from_settings(settings)
+    else:
+        from robochat_api.crm.memory import InMemoryCRMAdapter
+
+        crm = InMemoryCRMAdapter()
     return DefaultDeps(
         retriever=_default_get_retriever(),
         provider=provider,
         classifier=LLMClassifier(provider),
         cache=cache,
+        router=LLMIntentRouter(provider),
+        crm=crm,
     )
 
 

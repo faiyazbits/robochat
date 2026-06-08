@@ -5,6 +5,13 @@ import { IdentityService } from './identity.service';
 import type { AgentStateLabel, ChatMessage, ChatStatus } from './chat.types';
 import { STARTER_QUESTIONS } from './starter-questions';
 
+/** The tool-invocation chip state surfaced by `tool_started` / `tool_result`. */
+interface ToolState {
+  tool: string;
+  status: 'running' | 'ok' | 'failed';
+  summary?: string;
+}
+
 /**
  * The conversation surface: starter questions, the message list, a loading
  * indicator while streaming, an error banner, and the composer. Renders
@@ -34,6 +41,23 @@ import { STARTER_QUESTIONS } from './starter-questions';
         @for (message of messages(); track $index) {
           <div class="message" [class.message--user]="message.role === 'user'">
             {{ message.text }}
+          </div>
+        }
+
+        @if (toolState(); as tool) {
+          <div
+            class="tool-state"
+            [class.tool-state--ok]="tool.status === 'ok'"
+            [class.tool-state--failed]="tool.status === 'failed'"
+            role="status"
+          >
+            @if (tool.status === 'running') {
+              Filing your issue…
+            } @else if (tool.status === 'ok') {
+              Issue filed{{ tool.summary ? ' — ' + tool.summary : '' }}
+            } @else {
+              Couldn't file the issue{{ tool.summary ? ' — ' + tool.summary : '' }}
+            }
           </div>
         }
 
@@ -124,6 +148,22 @@ import { STARTER_QUESTIONS } from './starter-questions';
         color: #777;
         font-style: italic;
       }
+      .tool-state {
+        padding: 0.375rem 0.625rem;
+        border-radius: 0.5rem;
+        background: #e8f0fe;
+        color: #1a73e8;
+        font-size: 0.85rem;
+        align-self: flex-start;
+      }
+      .tool-state--ok {
+        background: #e6f4ea;
+        color: #1a73e8;
+      }
+      .tool-state--failed {
+        background: #fce8e6;
+        color: #c5221f;
+      }
       .error {
         padding: 0.5rem 0.75rem;
         border-radius: 0.5rem;
@@ -176,6 +216,13 @@ export class ChatPanelComponent {
   /** Flipped true once the first token lands, which hides the chip. */
   private readonly tokensReceived = signal(false);
 
+  /**
+   * The live tool-invocation chip: `running` while the issue is being filed,
+   * resolving to `ok`/`failed` with a summary on the `tool_result`. `null` when
+   * no tool ran this turn. Cleared on the next {@link send}.
+   */
+  protected readonly toolState = signal<ToolState | null>(null);
+
   protected readonly showStarters = computed(() => this.messages().length === 0);
 
   /** Whether sending is currently permitted. */
@@ -207,6 +254,7 @@ export class ChatPanelComponent {
     this.errorMessage.set(null);
     this.agentState.set(null);
     this.tokensReceived.set(false);
+    this.toolState.set(null);
     this.messages.update((list) => [
       ...list,
       { role: 'user', text },
@@ -222,6 +270,17 @@ export class ChatPanelComponent {
             break;
           case 'token':
             this.appendToAssistant(event.value);
+            break;
+          case 'tool_started':
+            this.agentState.set('running_tool');
+            this.toolState.set({ tool: event.tool, status: 'running' });
+            break;
+          case 'tool_result':
+            this.toolState.set({
+              tool: event.tool,
+              status: event.ok ? 'ok' : 'failed',
+              summary: event.summary,
+            });
             break;
           case 'error':
             this.agentState.set(null);

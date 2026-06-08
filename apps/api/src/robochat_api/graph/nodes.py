@@ -11,9 +11,20 @@ from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from typing import Protocol
 
-from robochat_api.graph.state import QAState, Scope
+from pydantic import ValidationError
+
+from robochat_api.crm.memory import InMemoryCRMAdapter
+from robochat_api.crm.models import IssueDraft
+from robochat_api.crm.port import CRMPort
+from robochat_api.graph.state import IssueToolInvocation, QAState, Scope, UseCase
 from robochat_api.llm.classifier import Classifier, LLMClassifier
-from robochat_api.llm.provider import ChatMessage, LLMProvider
+from robochat_api.llm.provider import (
+    ChatMessage,
+    LLMProvider,
+    ToolCallingProvider,
+    ToolSpec,
+)
+from robochat_api.llm.router import IntentRouter, LLMIntentRouter
 from robochat_api.rag.cache import (
     NullSemanticCache,
     QdrantSemanticCache,
@@ -22,6 +33,30 @@ from robochat_api.rag.cache import (
 from robochat_api.rag.retrieve import RetrievedChunk, Retriever
 
 PromptBuilder = Callable[[str, list[RetrievedChunk]], list[ChatMessage]]
+
+# The ``file_issue`` tool definition derives straight from the IssueDraft schema,
+# so the model's required fields are exactly the tool's argument contract.
+ISSUE_TOOL_SPEC = ToolSpec.from_model(
+    "file_issue",
+    "File a well-formed product issue once title, description, and area are known.",
+    IssueDraft,
+)
+
+# Streamed when the model files an issue with no accompanying text, and the
+# fallback clarifying question when the model neither calls the tool nor speaks.
+_DEFAULT_CLARIFY = (
+    "I can file that as an issue. Could you tell me a bit more — what "
+    "feature or part of Robogebra is affected, and what exactly goes wrong?"
+)
+_ISSUE_SYSTEM_PROMPT = (
+    "You are Robogebra's issue-collection agent. Your job is to file a "
+    "well-formed product issue using the file_issue tool. An issue is "
+    "well-formed only when you know the title, a description, and the area "
+    "(which Robogebra feature/part is affected). If any of those required "
+    "fields is missing from the user's message, do NOT call the tool — instead "
+    "ask one concise clarifying question for the missing information. If you "
+    "have enough, call file_issue with your best-structured arguments."
+)
 
 # Canned refusals streamed verbatim (per-word) so the bridge consumes them
 # exactly like a real answer. The math copy points the user to Robogebra's
@@ -52,6 +87,9 @@ class GraphDeps(Protocol):
     prompt: PromptBuilder
     classifier: Classifier
     cache: SemanticCache
+    router: IntentRouter
+    tool_provider: ToolCallingProvider
+    crm: CRMPort
 
 
 def build_grounded_prompt(
@@ -92,6 +130,9 @@ class DefaultDeps:
     prompt: PromptBuilder = build_grounded_prompt
     classifier: Classifier = field(default=None)  # type: ignore[assignment]
     cache: SemanticCache = field(default=None)  # type: ignore[assignment]
+    router: IntentRouter = field(default=None)  # type: ignore[assignment]
+    tool_provider: ToolCallingProvider = field(default=None)  # type: ignore[assignment]
+    crm: CRMPort = field(default=None)  # type: ignore[assignment]
 
     def __post_init__(self) -> None:
         # Default the classifier to one backed by the same provider, so callers
@@ -109,6 +150,26 @@ class DefaultDeps:
                 if settings.cache_enabled
                 else NullSemanticCache()
             )
+        # Default the supervisor router to one backed by the same provider.
+        if self.router is None:
+            self.router = LLMIntentRouter(self.provider)
+        # Default the tool provider to the same provider when it can do tool
+        # calls (DeepSeekProvider does); otherwise leave it for the caller.
+        if self.tool_provider is None and hasattr(
+            self.provider, "complete_with_tools"
+        ):
+            self.tool_provider = self.provider  # type: ignore[assignment]
+        # Default the CRM adapter to in-memory unless Mongo is configured.
+        if self.crm is None:
+            from robochat_api.config import get_settings
+
+            settings = get_settings()
+            if settings.crm_backend == "mongo":
+                from robochat_api.crm.mongo import from_settings
+
+                self.crm = from_settings(settings)
+            else:
+                self.crm = InMemoryCRMAdapter()
 
 
 def _token_stream(text: str) -> AsyncIterator[str]:
@@ -195,3 +256,86 @@ async def refuse_node(state: QAState, *, deps: GraphDeps) -> dict[str, object]:
         else OFF_TOPIC_REFUSAL
     )
     return {"answer_stream": _token_stream(message), "final_answer": "", "chunks": []}
+
+
+async def supervisor_node(state: QAState, *, deps: GraphDeps) -> dict[str, object]:
+    """Route an in-scope message to a :class:`UseCase`; routing reads it
+    downstream. Pure — sets routing only, parallel to :func:`guardrail_node`."""
+    use_case = await deps.router.route(state["question"])
+    return {"use_case": use_case}
+
+
+async def collect_issue_node(
+    state: QAState, *, deps: GraphDeps
+) -> dict[str, object]:
+    """Single-turn Issue Collection: either file the issue or ask one
+    clarifying question.
+
+    Uses the tool-calling provider to extract a well-formed :class:`IssueDraft`.
+    No tool call → stream the model's clarifying question (no CRM write). A
+    ``file_issue`` call → validate the args, persist through the CRM port, and
+    stream a confirmation. Nodes never emit events; the structured
+    ``tool_invocations`` are what the bridge turns into tool events.
+    """
+    use_case = state.get("use_case", UseCase.ISSUE_COLLECTION)
+    messages = [
+        ChatMessage(role="system", content=_ISSUE_SYSTEM_PROMPT),
+        ChatMessage(role="user", content=state["question"]),
+    ]
+    turn = await deps.tool_provider.complete_with_tools(
+        messages, tools=[ISSUE_TOOL_SPEC]
+    )
+
+    call = next(
+        (c for c in turn.tool_calls if c.name == "file_issue"), None
+    )
+    if call is None:
+        # Clarifying question: stream the model's text (or a default) and end.
+        return {
+            "use_case": use_case,
+            "answer_stream": _token_stream(turn.text or _DEFAULT_CLARIFY),
+            "final_answer": "",
+            "tool_invocations": [],
+        }
+
+    try:
+        draft = IssueDraft.model_validate(call.arguments)
+    except ValidationError:
+        # The model proposed malformed args; record the failure and ask again.
+        retry = (
+            "I couldn't file that yet — I'm missing some required details. "
+            "Could you give me a clear title, a short description, and which "
+            "Robogebra feature or part is affected?"
+        )
+        return {
+            "use_case": use_case,
+            "answer_stream": _token_stream(retry),
+            "final_answer": "",
+            "tool_invocations": [
+                IssueToolInvocation(
+                    tool="file_issue",
+                    args=call.arguments,
+                    ok=False,
+                    summary="Validation failed",
+                )
+            ],
+        }
+
+    record = await deps.crm.create_issue(draft, user_id=state["user_id"])
+    confirmation = (
+        f"I've filed your issue '{record.title}' (ref {record.id}). "
+        "Our team will take a look — thanks for the report!"
+    )
+    return {
+        "use_case": use_case,
+        "answer_stream": _token_stream(confirmation),
+        "final_answer": "",
+        "tool_invocations": [
+            IssueToolInvocation(
+                tool="file_issue",
+                args=call.arguments,
+                ok=True,
+                summary=f"Filed issue {record.id}",
+            )
+        ],
+    }

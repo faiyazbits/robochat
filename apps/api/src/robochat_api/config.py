@@ -7,6 +7,7 @@ configuration via ``app.dependency_overrides[get_settings]``.
 from __future__ import annotations
 
 from functools import lru_cache
+from typing import Literal
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -51,6 +52,14 @@ class Settings(BaseSettings):
     cache_similarity_threshold: float = 0.92
     cache_ttl_seconds: int = 86_400          # 24h
     cache_enabled: bool = True
+
+    # --- CRM (issue 07) -----------------------------------------------------
+    # ``memory`` keeps tests/local on the in-memory adapter; Docker/prod opt
+    # into Mongo. Mongo credentials reuse the docker-compose defaults.
+    mongo_url: str = "mongodb://robochat:robochat@localhost:27017"
+    mongo_db: str = "robochat"
+    crm_issues_collection: str = "issues"
+    crm_backend: Literal["memory", "mongo"] = "memory"
 
 
 @lru_cache

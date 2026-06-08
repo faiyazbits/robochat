@@ -89,6 +89,39 @@ class _CacheHitGraph:
         }
 
 
+class _IssueGraph:
+    """Stands in for the compiled graph on the Issue Collection path: routes to
+    issue_collection, records one filed tool invocation, and streams a
+    confirmation as token-like pieces."""
+
+    def __init__(self, confirmation: str, *, issue_id: str = "issue-1") -> None:
+        self._confirmation = confirmation
+        self._issue_id = issue_id
+
+    async def ainvoke(self, state: dict[str, object], *_a: object, **_k: object) -> dict[str, object]:
+        from robochat_api.graph.state import IssueToolInvocation, UseCase
+
+        async def _stream():
+            words = self._confirmation.split(" ")
+            for i, word in enumerate(words):
+                yield word if i == len(words) - 1 else f"{word} "
+
+        return {
+            "chunks": [],
+            "answer_stream": _stream(),
+            "final_answer": "",
+            "use_case": UseCase.ISSUE_COLLECTION,
+            "tool_invocations": [
+                IssueToolInvocation(
+                    tool="file_issue",
+                    args={"title": "Search crashes", "area": "Search"},
+                    ok=True,
+                    summary=f"Filed issue {self._issue_id}",
+                )
+            ],
+        }
+
+
 @pytest.fixture
 def client(monkeypatch: pytest.MonkeyPatch) -> TestClient:
     app.dependency_overrides[get_settings] = _test_settings
@@ -202,6 +235,59 @@ def test_streams_cache_hit_end_to_end(monkeypatch: pytest.MonkeyPatch) -> None:
 
         tokens = [e["value"] for e in events if e["type"] == "token"]
         assert "".join(tokens) == cached
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_streams_issue_collection_tool_events_end_to_end(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app.dependency_overrides[get_settings] = _test_settings
+    confirmation = "I've filed your issue 'Search crashes' (ref issue-1)."
+    monkeypatch.setattr(
+        "robochat_api.streaming.bridge._default_qa_graph",
+        _IssueGraph(confirmation, issue_id="issue-1"),
+    )
+    try:
+        token = _mint({"user_id": "u1"})
+        response = TestClient(app).post(
+            "/chat",
+            headers={"Authorization": f"Bearer {token}"},
+            json={"message": "Search crashes when I open Study List"},
+        )
+
+        assert response.status_code == 200
+        events = _parse_sse(response.text)
+        types = [e["type"] for e in events]
+
+        # Ordered SSE contract for the issue path: routing → thinking →
+        # running_tool → tool_started → tool_result → token(s) → done.
+        assert types[0] == "agent_state"  # retrieve/retrieving (pre-graph)
+        routing = next(e for e in events if e.get("state") == "routing")
+        assert routing["node"] == "supervisor"
+
+        started_idx = types.index("tool_started")
+        result_idx = types.index("tool_result")
+        first_token_idx = types.index("token")
+        assert started_idx < result_idx < first_token_idx
+        assert types[-1] == "done"
+
+        # running_tool agent_state precedes the tool_started frame.
+        running = next(
+            i for i, e in enumerate(events) if e.get("state") == "running_tool"
+        )
+        assert running < started_idx
+
+        started = events[started_idx]
+        assert started["tool"] == "file_issue"
+        assert started["args"] == {"title": "Search crashes", "area": "Search"}
+
+        result_frame = events[result_idx]
+        assert result_frame["ok"] is True
+        assert result_frame["summary"] == "Filed issue issue-1"
+
+        tokens = [e["value"] for e in events if e["type"] == "token"]
+        assert "".join(tokens) == confirmation
     finally:
         app.dependency_overrides.clear()
 

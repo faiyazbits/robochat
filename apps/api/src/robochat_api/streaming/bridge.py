@@ -67,6 +67,12 @@ async def stream_qa_turn(
             answer_stream = result.get("answer_stream")
             final_answer = result.get("final_answer", "")
 
+            # The graph has routed by now; surface the supervisor's decision
+            # when it actually ran (in-scope turns set ``use_case``; a refused
+            # turn never reaches the supervisor).
+            if result.get("use_case") is not None:
+                yield AgentStateEvent(node="supervisor", state="routing")
+
             yield AgentStateEvent(node="generate", state="thinking")
 
             cache_hit = result.get("cache_hit")
@@ -74,6 +80,25 @@ async def stream_qa_turn(
                 from robochat_api.sse_events import CacheHitEvent
 
                 yield CacheHitEvent(similarity=float(cache_hit["similarity"]))
+
+            # Tool invocations recorded by collect_issue: emit running_tool, then
+            # for each invocation a started→result pair, preserving protocol
+            # order (started → result → confirmation tokens). Nodes never emit
+            # events; the bridge is the only emitter, so these surface after the
+            # node ran but in the correct order.
+            tool_invocations = result.get("tool_invocations")
+            if tool_invocations:
+                from robochat_api.sse_events import (
+                    ToolResultEvent,
+                    ToolStartedEvent,
+                )
+
+                yield AgentStateEvent(node="collect_issue", state="running_tool")
+                for inv in tool_invocations:
+                    yield ToolStartedEvent(tool=inv.tool, args=inv.args)
+                    yield ToolResultEvent(
+                        tool=inv.tool, ok=inv.ok, summary=inv.summary
+                    )
 
             if answer_stream is None:
                 # No LLM configured: yield the buffered final_answer as one

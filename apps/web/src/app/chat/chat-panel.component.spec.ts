@@ -151,6 +151,51 @@ describe('ChatPanelComponent', () => {
     expect(component['status']()).toBe('idle');
   });
 
+  /** The tool-invocation chip element, if rendered. */
+  function toolChip(): HTMLElement | null {
+    return (fixture.nativeElement as HTMLElement).querySelector('.tool-state');
+  }
+
+  it('renders the tool chip running then resolves to the filed confirmation', async () => {
+    const sending = component.send('Search crashes when I open Study List');
+    await settle();
+
+    fake.push(
+      'data: {"type":"agent_state","node":"supervisor","state":"routing"}\r\n\r\n',
+    );
+    await settle();
+
+    fake.push(
+      'data: {"type":"tool_started","tool":"file_issue","args":{"title":"Search crashes"}}\r\n\r\n',
+    );
+    await settle();
+    // Pending indicator while the issue is being filed.
+    expect(toolChip()?.textContent).toContain('Filing your issue…');
+
+    fake.push(
+      'data: {"type":"tool_result","tool":"file_issue","ok":true,"summary":"Filed issue issue-1"}\r\n\r\n',
+    );
+    await settle();
+    expect(toolChip()?.textContent).toContain('Issue filed');
+    expect(toolChip()?.textContent).toContain('Filed issue issue-1');
+
+    fake.push(
+      'data: {"type":"token","value":"I\'ve filed your issue."}\r\n\r\n',
+    );
+    await settle();
+    expect(assistantText()).toBe("I've filed your issue.");
+    // The resolved chip persists alongside the confirmation text.
+    expect(toolChip()?.textContent).toContain('Issue filed');
+
+    fake.push('data: {"type":"done"}\r\n\r\n');
+    fake.close();
+    await sending;
+    await settle();
+
+    expect(component['status']()).toBe('idle');
+    expect(toolChip()?.textContent).toContain('Issue filed');
+  });
+
   it('surfaces the error state on an error frame', async () => {
     const sending = component.send('Hello');
     await settle();
