@@ -18,7 +18,10 @@ export class ChatStreamService {
   private readonly fetchFn = inject(FETCH);
   private readonly identity = inject(IdentityService);
 
-  async *stream(message: string): AsyncGenerator<ServerSentEvent> {
+  async *stream(
+    message: string,
+    screenshotKeys: string[] = [],
+  ): AsyncGenerator<ServerSentEvent> {
     const controller = new AbortController();
     try {
       const token = await this.identity.token();
@@ -28,7 +31,7 @@ export class ChatStreamService {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`,
         },
-        body: JSON.stringify({ message }),
+        body: JSON.stringify({ message, screenshot_keys: screenshotKeys }),
         signal: controller.signal,
       });
 

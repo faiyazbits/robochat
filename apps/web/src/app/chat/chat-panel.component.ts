@@ -2,6 +2,7 @@ import { Component, computed, inject, signal } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { ChatStreamService } from './chat-stream.service';
 import { IdentityService } from './identity.service';
+import { UploadService } from './upload.service';
 import type { AgentStateLabel, ChatMessage, ChatStatus } from './chat.types';
 import { STARTER_QUESTIONS } from './starter-questions';
 
@@ -10,6 +11,14 @@ interface ToolState {
   tool: string;
   status: 'running' | 'ok' | 'failed';
   summary?: string;
+}
+
+/** Per-file upload state for a screenshot picked in the composer. */
+interface PendingAttachment {
+  id: number;
+  name: string;
+  status: 'uploading' | 'done' | 'failed';
+  key?: string;
 }
 
 /**
@@ -75,14 +84,65 @@ interface ToolState {
       </div>
 
       <form class="composer" (ngSubmit)="onSubmit()">
-        <input
-          type="text"
-          name="draft"
-          placeholder="Ask about Robogebra…"
-          [(ngModel)]="draftModel"
-          [disabled]="status() === 'streaming'"
-        />
-        <button type="submit" [disabled]="!canSend()">Send</button>
+        @if (pendingAttachments().length > 0) {
+          <ul class="attachments">
+            @for (attachment of pendingAttachments(); track attachment.id) {
+              <li
+                class="attachment"
+                [class.attachment--failed]="attachment.status === 'failed'"
+              >
+                <span class="attachment__name">{{ attachment.name }}</span>
+                <span class="attachment__status">
+                  @switch (attachment.status) {
+                    @case ('uploading') {
+                      uploading…
+                    }
+                    @case ('done') {
+                      ✓
+                    }
+                    @case ('failed') {
+                      failed
+                    }
+                  }
+                </span>
+                <button
+                  type="button"
+                  class="attachment__remove"
+                  aria-label="Remove attachment"
+                  (click)="removeAttachment(attachment.id)"
+                >
+                  ×
+                </button>
+              </li>
+            }
+          </ul>
+        }
+        <div class="composer__row">
+          <button
+            type="button"
+            class="attach"
+            aria-label="Attach screenshot"
+            (click)="fileInput.click()"
+          >
+            📎
+          </button>
+          <input
+            #fileInput
+            type="file"
+            accept="image/*"
+            multiple
+            hidden
+            (change)="onFilesSelected($event)"
+          />
+          <input
+            type="text"
+            name="draft"
+            placeholder="Ask about Robogebra…"
+            [(ngModel)]="draftModel"
+            [disabled]="status() === 'streaming'"
+          />
+          <button type="submit" [disabled]="!canSend()">Send</button>
+        </div>
       </form>
     </section>
   `,
@@ -172,15 +232,69 @@ interface ToolState {
       }
       .composer {
         display: flex;
+        flex-direction: column;
         gap: 0.5rem;
         padding: 0.75rem;
         border-top: 1px solid #eee;
       }
-      .composer input {
+      .composer__row {
+        display: flex;
+        gap: 0.5rem;
+      }
+      .composer input[type='text'] {
         flex: 1;
         padding: 0.5rem;
         border: 1px solid #d0d0d0;
         border-radius: 0.5rem;
+      }
+      .attach {
+        padding: 0.5rem 0.625rem;
+        border: 1px solid #d0d0d0;
+        border-radius: 0.5rem;
+        background: #f7f7f7;
+        cursor: pointer;
+        line-height: 1;
+      }
+      .attachments {
+        list-style: none;
+        margin: 0;
+        padding: 0;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.375rem;
+      }
+      .attachment {
+        display: flex;
+        align-items: center;
+        gap: 0.375rem;
+        padding: 0.25rem 0.5rem;
+        border-radius: 0.5rem;
+        background: #e8f0fe;
+        color: #1a73e8;
+        font-size: 0.8rem;
+        max-width: 100%;
+      }
+      .attachment--failed {
+        background: #fce8e6;
+        color: #c5221f;
+      }
+      .attachment__name {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        max-width: 10rem;
+      }
+      .attachment__status {
+        opacity: 0.8;
+      }
+      .attachment__remove {
+        border: none;
+        background: transparent;
+        color: inherit;
+        cursor: pointer;
+        font-size: 1rem;
+        line-height: 1;
+        padding: 0;
       }
       .composer button {
         padding: 0.5rem 1rem;
@@ -200,6 +314,7 @@ interface ToolState {
 export class ChatPanelComponent {
   private readonly stream = inject(ChatStreamService);
   private readonly identity = inject(IdentityService);
+  private readonly uploads = inject(UploadService);
 
   protected readonly starterQuestions = STARTER_QUESTIONS;
 
@@ -222,6 +337,13 @@ export class ChatPanelComponent {
    * no tool ran this turn. Cleared on the next {@link send}.
    */
   protected readonly toolState = signal<ToolState | null>(null);
+
+  /**
+   * Screenshots picked in the composer, each tracked through its own upload
+   * lifecycle. The `done` entries' keys ride along on the next {@link send}.
+   */
+  protected readonly pendingAttachments = signal<PendingAttachment[]>([]);
+  private attachmentSeq = 0;
 
   protected readonly showStarters = computed(() => this.messages().length === 0);
 
@@ -250,11 +372,66 @@ export class ChatPanelComponent {
     void this.send(text);
   }
 
+  /** Handle files chosen via the hidden picker: upload and track each one. */
+  protected onFilesSelected(event: Event): void {
+    const input = event.target as HTMLInputElement;
+    const files = Array.from(input.files ?? []);
+    // Reset so re-picking the same file re-fires `change`.
+    input.value = '';
+    if (files.length > 0) {
+      void this.attach(files);
+    }
+  }
+
+  /** Drop a pending attachment before it's sent. */
+  protected removeAttachment(id: number): void {
+    this.pendingAttachments.update((list) => list.filter((a) => a.id !== id));
+  }
+
+  /**
+   * Push each file as `uploading`, upload them, then flip each entry to `done`
+   * (storing its object key) or `failed`. Per-file state drives the chips.
+   */
+  private async attach(files: File[]): Promise<void> {
+    const entries: PendingAttachment[] = files.map((file) => ({
+      id: ++this.attachmentSeq,
+      name: file.name,
+      status: 'uploading',
+    }));
+    this.pendingAttachments.update((list) => [...list, ...entries]);
+
+    try {
+      const uploaded = await this.uploads.upload(files);
+      this.pendingAttachments.update((list) =>
+        list.map((a) => {
+          const idx = entries.findIndex((e) => e.id === a.id);
+          if (idx === -1) {
+            return a;
+          }
+          const result = uploaded[idx];
+          return result
+            ? { ...a, status: 'done', key: result.key }
+            : { ...a, status: 'failed' };
+        }),
+      );
+    } catch {
+      const ids = new Set(entries.map((e) => e.id));
+      this.pendingAttachments.update((list) =>
+        list.map((a) => (ids.has(a.id) ? { ...a, status: 'failed' } : a)),
+      );
+    }
+  }
+
   async send(text: string): Promise<void> {
     this.errorMessage.set(null);
     this.agentState.set(null);
     this.tokensReceived.set(false);
     this.toolState.set(null);
+    // Only successfully-uploaded screenshots carry keys onto the turn.
+    const screenshotKeys = this.pendingAttachments()
+      .filter((a) => a.status === 'done' && a.key)
+      .map((a) => a.key as string);
+    this.pendingAttachments.set([]);
     this.messages.update((list) => [
       ...list,
       { role: 'user', text },
@@ -263,7 +440,7 @@ export class ChatPanelComponent {
     this.status.set('streaming');
 
     try {
-      for await (const event of this.stream.stream(text)) {
+      for await (const event of this.stream.stream(text, screenshotKeys)) {
         switch (event.type) {
           case 'agent_state':
             this.agentState.set(event.state);

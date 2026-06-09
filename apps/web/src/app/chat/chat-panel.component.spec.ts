@@ -34,6 +34,10 @@ describe('ChatPanelComponent', () => {
   let fixture: ComponentFixture<ChatPanelComponent>;
   let component: ChatPanelComponent;
   let fake: FakeStream;
+  /** Controls what `POST /uploads` returns for the attachment tests. */
+  let uploadResponder: () => Promise<Response>;
+  /** Every fetch the panel made, in order (URL + init). */
+  let calls: Array<{ url: string; init?: RequestInit }>;
 
   function html(): string {
     return (fixture.nativeElement as HTMLElement).textContent ?? '';
@@ -56,9 +60,28 @@ describe('ChatPanelComponent', () => {
     fixture.detectChanges();
   }
 
+  /**
+   * Settle repeatedly: the upload path chains several untracked promises
+   * (async JWT signing → fetch → `response.json()`), so a single tick isn't
+   * enough to drain it before the chips update.
+   */
+  async function settleUpload(): Promise<void> {
+    for (let i = 0; i < 5; i++) {
+      await settle();
+    }
+  }
+
   beforeEach(async () => {
     fake = new FakeStream();
-    const fakeFetch = (() => Promise.resolve(fake.response)) as unknown as typeof fetch;
+    calls = [];
+    uploadResponder = () =>
+      Promise.resolve(new Response(JSON.stringify({ files: [] }), { status: 200 }));
+    const fakeFetch = ((url: string, init?: RequestInit) => {
+      calls.push({ url, init });
+      return url.includes('/uploads')
+        ? uploadResponder()
+        : Promise.resolve(fake.response);
+    }) as unknown as typeof fetch;
 
     await TestBed.configureTestingModule({
       imports: [ChatPanelComponent],
@@ -194,6 +217,127 @@ describe('ChatPanelComponent', () => {
 
     expect(component['status']()).toBe('idle');
     expect(toolChip()?.textContent).toContain('Issue filed');
+  });
+
+  /** All attachment chips, if any. */
+  function attachmentChips(): HTMLElement[] {
+    return Array.from(
+      (fixture.nativeElement as HTMLElement).querySelectorAll('.attachment'),
+    );
+  }
+
+  function pngFile(name: string): File {
+    return new File([new Uint8Array([1, 2, 3])], name, { type: 'image/png' });
+  }
+
+  it('uploads an attachment, shows its chip done, and sends its key', async () => {
+    uploadResponder = () =>
+      Promise.resolve(
+        new Response(
+          JSON.stringify({
+            files: [
+              {
+                key: 'screenshots/ada/abc-bug.png',
+                url: null,
+                filename: 'bug.png',
+                contentType: 'image/png',
+              },
+            ],
+          }),
+          { status: 200 },
+        ),
+      );
+
+    component['onFilesSelected']({
+      target: { files: [pngFile('bug.png')], value: '' },
+    } as unknown as Event);
+    await settleUpload();
+
+    // The chip renders the file name and resolves to done (✓).
+    const chips = attachmentChips();
+    expect(chips.length).toBe(1);
+    expect(chips[0].textContent).toContain('bug.png');
+    expect(chips[0].textContent).toContain('✓');
+    expect(component['pendingAttachments']()[0].status).toBe('done');
+
+    // Sending threads the uploaded key into the /chat body and clears the chips.
+    const sending = component.send('Search crashes');
+    await settle();
+
+    const chatCall = calls.find((c) => c.url.includes('/chat'));
+    expect(chatCall?.init?.body).toBe(
+      JSON.stringify({
+        message: 'Search crashes',
+        screenshot_keys: ['screenshots/ada/abc-bug.png'],
+      }),
+    );
+    expect(attachmentChips().length).toBe(0);
+
+    fake.push('data: {"type":"done"}\r\n\r\n');
+    fake.close();
+    await sending;
+    await settle();
+  });
+
+  it('marks the chip failed when the upload fails and sends no key', async () => {
+    uploadResponder = () => Promise.resolve(new Response('boom', { status: 413 }));
+
+    component['onFilesSelected']({
+      target: { files: [pngFile('big.png')], value: '' },
+    } as unknown as Event);
+    await settleUpload();
+
+    const chips = attachmentChips();
+    expect(chips.length).toBe(1);
+    expect(chips[0].textContent).toContain('failed');
+    expect(component['pendingAttachments']()[0].status).toBe('failed');
+
+    const sending = component.send('Hi');
+    await settle();
+
+    const chatCall = calls.find((c) => c.url.includes('/chat'));
+    expect(chatCall?.init?.body).toBe(
+      JSON.stringify({ message: 'Hi', screenshot_keys: [] }),
+    );
+
+    fake.push('data: {"type":"done"}\r\n\r\n');
+    fake.close();
+    await sending;
+    await settle();
+  });
+
+  it('removes a pending attachment when its × is clicked', async () => {
+    uploadResponder = () =>
+      Promise.resolve(
+        new Response(
+          JSON.stringify({
+            files: [
+              {
+                key: 'screenshots/ada/abc-bug.png',
+                url: null,
+                filename: 'bug.png',
+                contentType: 'image/png',
+              },
+            ],
+          }),
+          { status: 200 },
+        ),
+      );
+
+    component['onFilesSelected']({
+      target: { files: [pngFile('bug.png')], value: '' },
+    } as unknown as Event);
+    await settleUpload();
+    expect(attachmentChips().length).toBe(1);
+
+    const remove = attachmentChips()[0].querySelector(
+      '.attachment__remove',
+    ) as HTMLButtonElement;
+    remove.click();
+    await settle();
+
+    expect(attachmentChips().length).toBe(0);
+    expect(component['pendingAttachments']().length).toBe(0);
   });
 
   it('surfaces the error state on an error frame', async () => {

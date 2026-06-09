@@ -61,6 +61,23 @@ class Settings(BaseSettings):
     crm_issues_collection: str = "issues"
     crm_backend: Literal["memory", "mongo"] = "memory"
 
+    # --- Blob storage / MinIO (issue 08) -----------------------------------
+    # ``memory`` keeps tests/local on the in-memory blob store; Docker/prod
+    # opt into MinIO (S3-compatible). Credentials reuse the compose defaults.
+    blob_backend: Literal["memory", "minio"] = "memory"
+    minio_endpoint_url: str = "http://localhost:9000"
+    minio_access_key: str = "minioadmin"
+    minio_secret_key: str = "minioadmin"
+    minio_region: str = "auto"
+    minio_screenshots_bucket: str = "screenshots"
+    upload_max_bytes: int = 5 * 1024 * 1024  # per-file cap
+    upload_allowed_content_types: list[str] = [
+        "image/png",
+        "image/jpeg",
+        "image/webp",
+        "image/gif",
+    ]
+
 
 @lru_cache
 def get_settings() -> Settings:

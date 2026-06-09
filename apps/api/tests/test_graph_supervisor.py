@@ -50,9 +50,14 @@ def _chunk() -> RetrievedChunk:
     )
 
 
-def _run_graph(graph, question: str) -> tuple[dict[str, object], str]:
+def _run_graph(
+    graph, question: str, *, screenshot_keys: list[str] | None = None
+) -> tuple[dict[str, object], str]:
     async def _run() -> tuple[dict[str, object], str]:
-        result = await graph.ainvoke({"question": question, "user_id": "u1"})
+        state: dict[str, object] = {"question": question, "user_id": "u1"}
+        if screenshot_keys is not None:
+            state["screenshot_keys"] = screenshot_keys
+        result = await graph.ainvoke(state)
         answer = "".join([piece async for piece in result["answer_stream"]])
         return result, answer
 
@@ -171,6 +176,49 @@ def test_tool_call_extracts_draft_and_files_issue() -> None:
     # The streamed answer is the filed-confirmation carrying the ref.
     assert "filed your issue" in answer.lower()
     assert issue_id in answer
+
+
+def test_screenshot_keys_from_state_merge_onto_persisted_draft() -> None:
+    # The tool args deliberately omit screenshot_keys (the field is excluded
+    # from the tool surface); the keys arrive on the state instead.
+    args = {
+        "title": "Search crashes",
+        "description": "The app crashes when I open Search.",
+        "area": "Search",
+    }
+    tool_provider = FakeToolCallingProvider(
+        [ToolCallingTurn(tool_calls=[ProposedToolCall(name="file_issue", arguments=args)])]
+    )
+    crm = InMemoryCRMAdapter()
+    deps = DefaultDeps(
+        retriever=StubRetriever([]),
+        provider=FakeProvider(["unused"]),
+        classifier=StubClassifier(Scope.IN_SCOPE),
+        cache=StubSemanticCache(hit=None),
+        router=StubIntentRouter(UseCase.ISSUE_COLLECTION),
+        tool_provider=tool_provider,
+        crm=crm,
+    )
+    graph = build_qa_graph(deps)
+
+    keys = ["screenshots/u1/abc-shot.png", "screenshots/u1/def-shot2.png"]
+    result, answer = _run_graph(
+        graph, "Search crashes from Study List", screenshot_keys=keys
+    )
+
+    # The tool never saw screenshot_keys in its argument schema...
+    _messages, tools = tool_provider.calls[0]
+    assert "screenshot_keys" not in tools[0].parameters["properties"]
+
+    # ...yet the persisted record carries the server-authoritative keys.
+    issue_id = (result["tool_invocations"][0].summary or "").removeprefix(
+        "Filed issue "
+    ).strip()
+    stored = asyncio.run(crm.read_issue(issue_id))
+    assert stored is not None
+    assert stored.screenshot_keys == keys
+    # The confirmation acknowledges the attachments.
+    assert "2 screenshots attached" in answer
 
 
 def test_missing_field_asks_clarifying_question_without_filing() -> None:

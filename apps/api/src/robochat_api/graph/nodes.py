@@ -36,10 +36,13 @@ PromptBuilder = Callable[[str, list[RetrievedChunk]], list[ChatMessage]]
 
 # The ``file_issue`` tool definition derives straight from the IssueDraft schema,
 # so the model's required fields are exactly the tool's argument contract.
+# ``screenshot_keys`` is excluded: it's server-authoritative (filled from the
+# uploaded keys on the state), so the LLM never sees or supplies it.
 ISSUE_TOOL_SPEC = ToolSpec.from_model(
     "file_issue",
     "File a well-formed product issue once title, description, and area are known.",
     IssueDraft,
+    exclude={"screenshot_keys"},
 )
 
 # Streamed when the model files an issue with no accompanying text, and the
@@ -321,9 +324,20 @@ async def collect_issue_node(
             ],
         }
 
+    # Screenshot keys are server-authoritative: overwrite whatever the model
+    # emitted (it can't — the field is excluded from the tool) with the keys the
+    # widget uploaded out-of-band, threaded onto the state by the bridge.
+    draft.screenshot_keys = state.get("screenshot_keys", [])
+
     record = await deps.crm.create_issue(draft, user_id=state["user_id"])
+    attachment_note = ""
+    if record.screenshot_keys:
+        count = len(record.screenshot_keys)
+        attachment_note = (
+            f" with {count} screenshot{'s' if count != 1 else ''} attached"
+        )
     confirmation = (
-        f"I've filed your issue '{record.title}' (ref {record.id}). "
+        f"I've filed your issue '{record.title}' (ref {record.id}){attachment_note}. "
         "Our team will take a look — thanks for the report!"
     )
     return {

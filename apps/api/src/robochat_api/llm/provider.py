@@ -45,12 +45,31 @@ class ToolSpec(BaseModel):
 
     @classmethod
     def from_model(
-        cls, name: str, description: str, model: type[BaseModel]
+        cls,
+        name: str,
+        description: str,
+        model: type[BaseModel],
+        *,
+        exclude: set[str] | None = None,
     ) -> "ToolSpec":
+        """Derive a tool spec from a model's JSON schema.
+
+        ``exclude`` drops fields from the tool surface (properties + required)
+        so the model never sees them — e.g. server-authoritative fields like
+        ``screenshot_keys`` that we fill ourselves after the call.
+        """
+        parameters = model.model_json_schema()
+        if exclude:
+            properties = parameters.get("properties", {})
+            for field in exclude:
+                properties.pop(field, None)
+            required = parameters.get("required")
+            if required:
+                parameters["required"] = [r for r in required if r not in exclude]
         return cls(
             name=name,
             description=description,
-            parameters=model.model_json_schema(),
+            parameters=parameters,
         )
 
     def to_openai_tool(self) -> dict:

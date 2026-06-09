@@ -26,12 +26,19 @@ router = APIRouter()
 
 class ChatRequest(BaseModel):
     """The chat request body. Identity is *not* carried here — by design it
-    comes only from the verified token (ADR-0004)."""
+    comes only from the verified token (ADR-0004).
+
+    ``screenshot_keys`` carries object keys the widget got back from a prior
+    ``POST /uploads``; they are merged server-side onto the filed issue (the LLM
+    never supplies them — they stay server-authoritative, like identity)."""
 
     message: str
+    screenshot_keys: list[str] = []
 
 
-async def _qa_stream(message: str, *, user_id: str) -> AsyncIterator[dict[str, str]]:
+async def _qa_stream(
+    message: str, *, user_id: str, screenshot_keys: list[str]
+) -> AsyncIterator[dict[str, str]]:
     """Adapt the bridge's typed events into ``sse-starlette`` frames.
 
     The bridge already converts mid-stream failures into ``error`` events, so
@@ -40,7 +47,9 @@ async def _qa_stream(message: str, *, user_id: str) -> AsyncIterator[dict[str, s
     rather than a torn connection.
     """
     try:
-        async for event in stream_qa_turn(message, user_id=user_id):
+        async for event in stream_qa_turn(
+            message, user_id=user_id, screenshot_keys=screenshot_keys
+        ):
             yield {"data": event.model_dump_json()}
     except Exception as exc:  # noqa: BLE001 — surfaced to the client as an event
         yield {
@@ -55,4 +64,10 @@ async def chat(
     request: ChatRequest,
     user: Annotated[AuthenticatedUser, Depends(current_user)],
 ) -> EventSourceResponse:
-    return EventSourceResponse(_qa_stream(request.message, user_id=user.user_id))
+    return EventSourceResponse(
+        _qa_stream(
+            request.message,
+            user_id=user.user_id,
+            screenshot_keys=request.screenshot_keys,
+        )
+    )

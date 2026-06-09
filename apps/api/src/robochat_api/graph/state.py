@@ -55,6 +55,7 @@ class QAState(TypedDict, total=False):
 
     question: str
     user_id: str
+    screenshot_keys: list[str]
     scope: Scope
     use_case: UseCase
     chunks: list[RetrievedChunk]

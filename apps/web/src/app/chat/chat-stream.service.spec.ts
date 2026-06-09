@@ -68,7 +68,27 @@ describe('ChatStreamService', () => {
     const headers = calls[0].init?.headers as Record<string, string>;
     expect(headers['Authorization']).toMatch(/^Bearer .+\..+\..+$/);
     expect(headers['Content-Type']).toBe('application/json');
-    expect(calls[0].init?.body).toBe(JSON.stringify({ message: 'hello' }));
+    expect(calls[0].init?.body).toBe(
+      JSON.stringify({ message: 'hello', screenshot_keys: [] }),
+    );
+  });
+
+  it('includes the screenshot keys in the request body when provided', async () => {
+    const calls: Array<{ url: string; init?: RequestInit }> = [];
+    const fakeFetch = ((url: string, init?: RequestInit) => {
+      calls.push({ url, init });
+      return Promise.resolve(sseResponse(['data: {"type":"done"}\r\n\r\n']));
+    }) as unknown as typeof fetch;
+
+    const service = setup(fakeFetch);
+    await drain(service.stream('hello', ['screenshots/ada/abc-shot.png']));
+
+    expect(calls[0].init?.body).toBe(
+      JSON.stringify({
+        message: 'hello',
+        screenshot_keys: ['screenshots/ada/abc-shot.png'],
+      }),
+    );
   });
 
   it('yields a synthetic error event on a non-OK response', async () => {

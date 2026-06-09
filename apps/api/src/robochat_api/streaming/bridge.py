@@ -32,6 +32,7 @@ async def stream_qa_turn(
     message: str,
     *,
     user_id: str,
+    screenshot_keys: list[str] | None = None,
     graph: Any | None = None,
     settings: Settings | None = None,
 ) -> AsyncIterator[ServerSentEvent]:
@@ -39,6 +40,8 @@ async def stream_qa_turn(
 
     The two injectable seams are the compiled graph and the settings (which
     in turn selects the LLM provider). Tests pass stubs for both.
+    ``screenshot_keys`` (uploaded out-of-band via ``POST /uploads``) enter the
+    initial graph state so the issue-collection node can attach them.
     """
     settings = settings or get_settings()
     graph = graph if graph is not None else _default_qa_graph
@@ -62,7 +65,11 @@ async def stream_qa_turn(
                 _safe_update(span, metadata={"node": "retrieve", "state": "retrieving"})
 
             result = await graph.ainvoke(
-                {"question": message, "user_id": user_id}
+                {
+                    "question": message,
+                    "user_id": user_id,
+                    "screenshot_keys": screenshot_keys or [],
+                }
             )
             answer_stream = result.get("answer_stream")
             final_answer = result.get("final_answer", "")
