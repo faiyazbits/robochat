@@ -15,7 +15,12 @@ import pytest
 from mongomock_motor import AsyncMongoMockClient
 
 from robochat_api.crm.memory import InMemoryCRMAdapter
-from robochat_api.crm.models import IssueDraft, IssueRecord
+from robochat_api.crm.models import (
+    FeedbackDraft,
+    FeedbackRecord,
+    IssueDraft,
+    IssueRecord,
+)
 from robochat_api.crm.mongo import MongoCRMAdapter
 
 
@@ -43,8 +48,38 @@ async def _assert_crm_contract(adapter) -> None:
     assert await adapter.read_issue("missing") is None
 
 
+async def _assert_feedback_contract(adapter) -> None:
+    draft = FeedbackDraft(
+        message="I love the new Study List, but search feels slow.",
+        sentiment="positive",
+        category="suggestion",
+        area="Search",
+    )
+
+    record = await adapter.create_feedback(draft, user_id="u1")
+    assert isinstance(record, FeedbackRecord)
+    assert record.id
+    assert record.user_id == "u1"
+    assert record.status == "open"
+    assert record.created_at is not None
+    assert record.message == "I love the new Study List, but search feels slow."
+    assert record.sentiment == "positive"
+    assert record.category == "suggestion"
+    assert record.area == "Search"
+
+    fetched = await adapter.read_feedback(record.id)
+    assert fetched == record
+
+    assert await adapter.read_feedback("missing") is None
+
+
 def test_in_memory_adapter_honours_contract() -> None:
-    asyncio.run(_assert_crm_contract(InMemoryCRMAdapter()))
+    async def _run() -> None:
+        adapter = InMemoryCRMAdapter()
+        await _assert_crm_contract(adapter)
+        await _assert_feedback_contract(adapter)
+
+    asyncio.run(_run())
 
 
 def test_mongo_adapter_honours_contract() -> None:
@@ -52,5 +87,6 @@ def test_mongo_adapter_honours_contract() -> None:
         client = AsyncMongoMockClient(tz_aware=True)
         adapter = MongoCRMAdapter(client["robochat"], collection="issues")
         await _assert_crm_contract(adapter)
+        await _assert_feedback_contract(adapter)
 
     asyncio.run(_run())

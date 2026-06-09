@@ -27,12 +27,13 @@ class UseCase(str, Enum):
     """The supervisor's intent routing of an in-scope message.
 
     Backed by ``str`` so it serialises to plain JSON and compares equal to the
-    raw label strings the router emits. Feedback / feature-request are added by
-    their own later issues.
+    raw label strings the router emits. Feature-request is added by its own
+    later issue.
     """
 
     FEATURE_QA = "feature_qa"
     ISSUE_COLLECTION = "issue_collection"
+    FEEDBACK_COLLECTION = "feedback_collection"
 
 
 class IssueToolInvocation(BaseModel):

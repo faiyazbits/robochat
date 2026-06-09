@@ -59,6 +59,7 @@ class Settings(BaseSettings):
     mongo_url: str = "mongodb://robochat:robochat@localhost:27017"
     mongo_db: str = "robochat"
     crm_issues_collection: str = "issues"
+    crm_feedback_collection: str = "feedback"
     crm_backend: Literal["memory", "mongo"] = "memory"
 
     # --- Blob storage / MinIO (issue 08) -----------------------------------

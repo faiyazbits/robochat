@@ -100,7 +100,14 @@ async def stream_qa_turn(
                     ToolStartedEvent,
                 )
 
-                yield AgentStateEvent(node="collect_issue", state="running_tool")
+                from robochat_api.graph.state import UseCase
+
+                node = (
+                    "collect_feedback"
+                    if result.get("use_case") == UseCase.FEEDBACK_COLLECTION
+                    else "collect_issue"
+                )
+                yield AgentStateEvent(node=node, state="running_tool")
                 for inv in tool_invocations:
                     yield ToolStartedEvent(tool=inv.tool, args=inv.args)
                     yield ToolResultEvent(

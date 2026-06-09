@@ -60,12 +60,22 @@ interface PendingAttachment {
             [class.tool-state--failed]="tool.status === 'failed'"
             role="status"
           >
-            @if (tool.status === 'running') {
-              Filing your issue…
-            } @else if (tool.status === 'ok') {
-              Issue filed{{ tool.summary ? ' — ' + tool.summary : '' }}
+            @if (tool.tool === 'submit_feedback') {
+              @if (tool.status === 'running') {
+                Sending your feedback…
+              } @else if (tool.status === 'ok') {
+                Feedback received{{ tool.summary ? ' — ' + tool.summary : '' }}
+              } @else {
+                Couldn't send the feedback{{ tool.summary ? ' — ' + tool.summary : '' }}
+              }
             } @else {
-              Couldn't file the issue{{ tool.summary ? ' — ' + tool.summary : '' }}
+              @if (tool.status === 'running') {
+                Filing your issue…
+              } @else if (tool.status === 'ok') {
+                Issue filed{{ tool.summary ? ' — ' + tool.summary : '' }}
+              } @else {
+                Couldn't file the issue{{ tool.summary ? ' — ' + tool.summary : '' }}
+              }
             }
           </div>
         }

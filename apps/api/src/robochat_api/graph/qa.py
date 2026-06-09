@@ -15,6 +15,7 @@ from robochat_api.graph.nodes import (
     DefaultDeps,
     GraphDeps,
     cache_node,
+    collect_feedback_node,
     collect_issue_node,
     generate_node,
     guardrail_node,
@@ -41,14 +42,15 @@ def _route_on_scope(state: QAState) -> str:
 
 
 def _route_on_use_case(state: QAState) -> str:
-    """Conditional-edge selector: the issue-collection use case runs the
-    collect_issue flow; everything else falls through to the Feature-Q&A cache
-    path (which is untouched)."""
-    return (
-        "collect_issue"
-        if state.get("use_case") == UseCase.ISSUE_COLLECTION
-        else "cache"
-    )
+    """Conditional-edge selector: issue-collection runs the collect_issue flow,
+    feedback-collection runs collect_feedback; everything else falls through to
+    the Feature-Q&A cache path (which is untouched)."""
+    use_case = state.get("use_case")
+    if use_case == UseCase.ISSUE_COLLECTION:
+        return "collect_issue"
+    if use_case == UseCase.FEEDBACK_COLLECTION:
+        return "collect_feedback"
+    return "cache"
 
 
 def _route_on_cache(state: QAState) -> str:
@@ -81,6 +83,9 @@ def build_qa_graph(deps: GraphDeps):
     async def _collect_issue(state: QAState) -> dict[str, object]:
         return await collect_issue_node(state, deps=deps)
 
+    async def _collect_feedback(state: QAState) -> dict[str, object]:
+        return await collect_feedback_node(state, deps=deps)
+
     builder = StateGraph(QAState)
     builder.add_node("guardrail", _guardrail)
     builder.add_node("supervisor", _supervisor)
@@ -89,6 +94,7 @@ def build_qa_graph(deps: GraphDeps):
     builder.add_node("retrieve", _retrieve)
     builder.add_node("generate", _generate)
     builder.add_node("collect_issue", _collect_issue)
+    builder.add_node("collect_feedback", _collect_feedback)
     builder.add_edge(START, "guardrail")
     builder.add_conditional_edges(
         "guardrail",
@@ -98,7 +104,11 @@ def build_qa_graph(deps: GraphDeps):
     builder.add_conditional_edges(
         "supervisor",
         _route_on_use_case,
-        {"cache": "cache", "collect_issue": "collect_issue"},
+        {
+            "cache": "cache",
+            "collect_issue": "collect_issue",
+            "collect_feedback": "collect_feedback",
+        },
     )
     builder.add_conditional_edges(
         "cache",
@@ -109,6 +119,7 @@ def build_qa_graph(deps: GraphDeps):
     builder.add_edge("retrieve", "generate")
     builder.add_edge("generate", END)
     builder.add_edge("collect_issue", END)
+    builder.add_edge("collect_feedback", END)
     return builder.compile()
 
 

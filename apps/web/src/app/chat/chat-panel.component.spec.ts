@@ -219,6 +219,38 @@ describe('ChatPanelComponent', () => {
     expect(toolChip()?.textContent).toContain('Issue filed');
   });
 
+  it('renders the feedback chip running then resolves to received', async () => {
+    const sending = component.send('I love the new Study List');
+    await settle();
+
+    fake.push(
+      'data: {"type":"agent_state","node":"supervisor","state":"routing"}\r\n\r\n',
+    );
+    await settle();
+
+    fake.push(
+      'data: {"type":"tool_started","tool":"submit_feedback","args":{"message":"I love the new Study List"}}\r\n\r\n',
+    );
+    await settle();
+    // Pending indicator while the feedback is being sent.
+    expect(toolChip()?.textContent).toContain('Sending your feedback…');
+
+    fake.push(
+      'data: {"type":"tool_result","tool":"submit_feedback","ok":true,"summary":"Logged feedback fb-1"}\r\n\r\n',
+    );
+    await settle();
+    expect(toolChip()?.textContent).toContain('Feedback received');
+    expect(toolChip()?.textContent).toContain('Logged feedback fb-1');
+
+    fake.push('data: {"type":"done"}\r\n\r\n');
+    fake.close();
+    await sending;
+    await settle();
+
+    expect(component['status']()).toBe('idle');
+    expect(toolChip()?.textContent).toContain('Feedback received');
+  });
+
   /** All attachment chips, if any. */
   function attachmentChips(): HTMLElement[] {
     return Array.from(

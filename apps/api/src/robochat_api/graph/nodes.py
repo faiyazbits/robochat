@@ -14,7 +14,7 @@ from typing import Protocol
 from pydantic import ValidationError
 
 from robochat_api.crm.memory import InMemoryCRMAdapter
-from robochat_api.crm.models import IssueDraft
+from robochat_api.crm.models import FeedbackDraft, IssueDraft
 from robochat_api.crm.port import CRMPort
 from robochat_api.graph.state import IssueToolInvocation, QAState, Scope, UseCase
 from robochat_api.llm.classifier import Classifier, LLMClassifier
@@ -59,6 +59,31 @@ _ISSUE_SYSTEM_PROMPT = (
     "fields is missing from the user's message, do NOT call the tool — instead "
     "ask one concise clarifying question for the missing information. If you "
     "have enough, call file_issue with your best-structured arguments."
+)
+
+# The ``submit_feedback`` tool definition derives straight from FeedbackDraft;
+# every field is LLM-suppliable (no server-authoritative fields), so nothing is
+# excluded. Only ``message`` is required → it gates "well-formed".
+FEEDBACK_TOOL_SPEC = ToolSpec.from_model(
+    "submit_feedback",
+    "Log a piece of user feedback once you have a usable feedback message.",
+    FeedbackDraft,
+)
+
+# Streamed when the model submits feedback with no accompanying text, and the
+# fallback clarifying question when the model neither calls the tool nor speaks.
+_DEFAULT_FEEDBACK_CLARIFY = (
+    "I'd love to pass that along. Could you tell me a bit more about your "
+    "feedback — what's working well or what you'd like to see improved?"
+)
+_FEEDBACK_SYSTEM_PROMPT = (
+    "You are Robogebra's feedback-collection agent. Your job is to log user "
+    "feedback using the submit_feedback tool. Feedback is usable as soon as you "
+    "have a clear feedback message in the user's words. If the user's message "
+    "has no usable feedback yet, do NOT call the tool — instead ask one concise "
+    "clarifying question. If you have enough, call submit_feedback with your "
+    "best-structured arguments (inferring sentiment, category, and area when "
+    "you can)."
 )
 
 # Canned refusals streamed verbatim (per-word) so the bridge consumes them
@@ -350,6 +375,83 @@ async def collect_issue_node(
                 args=call.arguments,
                 ok=True,
                 summary=f"Filed issue {record.id}",
+            )
+        ],
+    }
+
+
+async def collect_feedback_node(
+    state: QAState, *, deps: GraphDeps
+) -> dict[str, object]:
+    """Single-turn Feedback Collection: either log the feedback or ask one
+    clarifying question.
+
+    Mirrors :func:`collect_issue_node`. Uses the tool-calling provider to
+    extract a :class:`FeedbackDraft`. No tool call → stream the model's
+    clarifying question (no CRM write). A ``submit_feedback`` call → validate the
+    args, persist through the CRM port, and stream a confirmation. Feedback is
+    text-only (no ``screenshot_keys``). Nodes never emit events; the structured
+    ``tool_invocations`` are what the bridge turns into tool events.
+    """
+    use_case = state.get("use_case", UseCase.FEEDBACK_COLLECTION)
+    messages = [
+        ChatMessage(role="system", content=_FEEDBACK_SYSTEM_PROMPT),
+        ChatMessage(role="user", content=state["question"]),
+    ]
+    turn = await deps.tool_provider.complete_with_tools(
+        messages, tools=[FEEDBACK_TOOL_SPEC]
+    )
+
+    call = next(
+        (c for c in turn.tool_calls if c.name == "submit_feedback"), None
+    )
+    if call is None:
+        # Clarifying question: stream the model's text (or a default) and end.
+        return {
+            "use_case": use_case,
+            "answer_stream": _token_stream(
+                turn.text or _DEFAULT_FEEDBACK_CLARIFY
+            ),
+            "final_answer": "",
+            "tool_invocations": [],
+        }
+
+    try:
+        draft = FeedbackDraft.model_validate(call.arguments)
+    except ValidationError:
+        # The model proposed malformed args; record the failure and ask again.
+        retry = (
+            "I couldn't log that yet — could you share your feedback in a "
+            "sentence or two so I can pass it along?"
+        )
+        return {
+            "use_case": use_case,
+            "answer_stream": _token_stream(retry),
+            "final_answer": "",
+            "tool_invocations": [
+                IssueToolInvocation(
+                    tool="submit_feedback",
+                    args=call.arguments,
+                    ok=False,
+                    summary="Validation failed",
+                )
+            ],
+        }
+
+    record = await deps.crm.create_feedback(draft, user_id=state["user_id"])
+    confirmation = (
+        f"Thanks for the feedback! I've logged it (ref {record.id})."
+    )
+    return {
+        "use_case": use_case,
+        "answer_stream": _token_stream(confirmation),
+        "final_answer": "",
+        "tool_invocations": [
+            IssueToolInvocation(
+                tool="submit_feedback",
+                args=call.arguments,
+                ok=True,
+                summary=f"Logged feedback {record.id}",
             )
         ],
     }

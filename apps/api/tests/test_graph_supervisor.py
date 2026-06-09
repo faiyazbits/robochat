@@ -22,7 +22,7 @@ from robochat_api.llm.provider import (
     ProposedToolCall,
     ToolCallingTurn,
 )
-from robochat_api.llm.router import StubIntentRouter
+from robochat_api.llm.router import LLMIntentRouter, StubIntentRouter
 from robochat_api.rag.cache import StubSemanticCache
 from robochat_api.rag.retrieve import RetrievedChunk
 
@@ -237,6 +237,137 @@ def test_missing_field_asks_clarifying_question_without_filing() -> None:
     graph = build_qa_graph(deps)
 
     result, answer = _run_graph(graph, "Something is broken")
+
+    # No CRM write, no successful invocation, and the clarifying question is
+    # streamed back verbatim.
+    assert result["tool_invocations"] == []
+    assert answer == clarify
+
+
+def test_router_coerce_maps_labels() -> None:
+    # The distinct substrings ("issue_collection" vs "feedback_collection")
+    # keep the substring-ordering in _coerce safe.
+    assert (
+        LLMIntentRouter._coerce("feedback_collection")
+        == UseCase.FEEDBACK_COLLECTION
+    )
+    assert (
+        LLMIntentRouter._coerce("issue_collection")
+        == UseCase.ISSUE_COLLECTION
+    )
+    assert LLMIntentRouter._coerce("feature_qa") == UseCase.FEATURE_QA
+    # Ambiguous output falls back to the safe, read-only Feature-Q&A path.
+    assert LLMIntentRouter._coerce("who knows") == UseCase.FEATURE_QA
+
+
+def test_feedback_collection_routing_skips_retrieval() -> None:
+    retriever = StubRetriever([_chunk()])
+    provider = FakeProvider(["should-not-be-used"])
+    tool_provider = FakeToolCallingProvider(
+        [
+            ToolCallingTurn(
+                tool_calls=[
+                    ProposedToolCall(
+                        name="submit_feedback",
+                        arguments={"message": "Love the new Study List!"},
+                    )
+                ]
+            )
+        ]
+    )
+    crm = InMemoryCRMAdapter()
+    deps = DefaultDeps(
+        retriever=retriever,
+        provider=provider,
+        classifier=StubClassifier(Scope.IN_SCOPE),
+        cache=StubSemanticCache(hit=None),
+        router=StubIntentRouter(UseCase.FEEDBACK_COLLECTION),
+        tool_provider=tool_provider,
+        crm=crm,
+    )
+    graph = build_qa_graph(deps)
+
+    result, _answer = _run_graph(graph, "I love the new Study List")
+
+    # Feedback Collection: the retriever and Q&A provider were never touched.
+    assert result["use_case"] == UseCase.FEEDBACK_COLLECTION
+    assert retriever.queries == []
+    assert provider.calls == []
+
+
+def test_tool_call_persists_feedback() -> None:
+    args = {
+        "message": "I love the new Study List, but search feels slow.",
+        "sentiment": "positive",
+        "category": "suggestion",
+        "area": "Search",
+    }
+    tool_provider = FakeToolCallingProvider(
+        [
+            ToolCallingTurn(
+                tool_calls=[
+                    ProposedToolCall(name="submit_feedback", arguments=args)
+                ]
+            )
+        ]
+    )
+    crm = InMemoryCRMAdapter()
+    deps = DefaultDeps(
+        retriever=StubRetriever([]),
+        provider=FakeProvider(["unused"]),
+        classifier=StubClassifier(Scope.IN_SCOPE),
+        cache=StubSemanticCache(hit=None),
+        router=StubIntentRouter(UseCase.FEEDBACK_COLLECTION),
+        tool_provider=tool_provider,
+        crm=crm,
+    )
+    graph = build_qa_graph(deps)
+
+    result, answer = _run_graph(
+        graph, "I love the new Study List, but search feels slow"
+    )
+
+    # Exactly one ok=True invocation was recorded.
+    invocations = result["tool_invocations"]
+    assert len(invocations) == 1
+    assert invocations[0].tool == "submit_feedback"
+    assert invocations[0].ok is True
+
+    # The CRM received a validated FeedbackDraft matching the tool args.
+    summary = invocations[0].summary or ""
+    feedback_id = summary.removeprefix("Logged feedback ").strip()
+
+    async def _read():
+        return await crm.read_feedback(feedback_id)
+
+    stored = asyncio.run(_read())
+    assert stored is not None
+    assert stored.message == "I love the new Study List, but search feels slow."
+    assert stored.sentiment == "positive"
+    assert stored.category == "suggestion"
+    assert stored.user_id == "u1"
+
+    # The streamed confirmation carries the ref.
+    assert "logged it" in answer.lower()
+    assert feedback_id in answer
+
+
+def test_feedback_missing_message_asks_clarifying_question() -> None:
+    clarify = "What would you like to share about your experience?"
+    tool_provider = FakeToolCallingProvider([ToolCallingTurn(text=clarify)])
+    crm = InMemoryCRMAdapter()
+    deps = DefaultDeps(
+        retriever=StubRetriever([]),
+        provider=FakeProvider(["unused"]),
+        classifier=StubClassifier(Scope.IN_SCOPE),
+        cache=StubSemanticCache(hit=None),
+        router=StubIntentRouter(UseCase.FEEDBACK_COLLECTION),
+        tool_provider=tool_provider,
+        crm=crm,
+    )
+    graph = build_qa_graph(deps)
+
+    result, answer = _run_graph(graph, "I have some thoughts")
 
     # No CRM write, no successful invocation, and the clarifying question is
     # streamed back verbatim.

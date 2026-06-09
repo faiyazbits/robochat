@@ -54,3 +54,37 @@ class IssueRecord(IssueDraft):
     user_id: str
     status: str = "open"
     created_at: datetime
+
+
+class FeedbackDraft(BaseModel):
+    """The free-form feedback the agent gathers before logging.
+
+    Only ``message`` is required → it gates what counts as "well-formed".
+    Used both as the ``submit_feedback`` tool schema and as the create input to
+    the CRM port.
+    """
+
+    message: str = Field(
+        description="The user's free-form feedback in their own words."
+    )
+    sentiment: Literal["positive", "neutral", "negative"] = Field(
+        default="neutral",
+        description="The overall sentiment of the feedback.",
+    )
+    category: Literal["praise", "suggestion", "complaint", "other"] = Field(
+        default="other",
+        description="What kind of feedback this is.",
+    )
+    area: str | None = Field(
+        default=None,
+        description="Optional Robogebra feature/part the feedback is about.",
+    )
+
+
+class FeedbackRecord(FeedbackDraft):
+    """A persisted feedback: a :class:`FeedbackDraft` plus identity and lifecycle."""
+
+    id: str
+    user_id: str
+    status: str = "open"
+    created_at: datetime

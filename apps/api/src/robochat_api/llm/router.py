@@ -26,6 +26,8 @@ _SYSTEM_PROMPT = (
     "general product support.\n"
     "- issue_collection: the user is reporting a bug, problem, or something "
     "broken that should be filed as an issue.\n"
+    "- feedback_collection: the user is giving feedback, praise, a suggestion, "
+    "or a general opinion — not reporting a bug and not asking a question.\n"
     "Reply with ONLY the single label and nothing else."
 )
 
@@ -66,6 +68,8 @@ class LLMIntentRouter:
         text = raw.strip().lower()
         if UseCase.ISSUE_COLLECTION.value in text:
             return UseCase.ISSUE_COLLECTION
+        if UseCase.FEEDBACK_COLLECTION.value in text:
+            return UseCase.FEEDBACK_COLLECTION
         return UseCase.FEATURE_QA
 
 
